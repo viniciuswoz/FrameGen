@@ -1,6 +1,6 @@
 <p align="center"><img src="res/framegen.png" width="128" alt="FrameGen"></p>
 
-# FrameGen — gerador de quadros para placas AMD (v0.2.3)
+# FrameGen — gerador de quadros para placas AMD (v0.2.4)
 
 Gera quadros intermediários a partir da captura de tela, no estilo do Lossless Scaling.
 Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também NVIDIA e Intel).
@@ -10,19 +10,21 @@ Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também
    No modo tela cheia exclusiva o overlay não aparece por cima.
 2. Abra o `FrameGen.exe`. A pasta `shaders` precisa ficar junto dele.
 3. Na janela do FrameGen, ligue a **Geração de quadros** e escolha:
-   - **FPS do jogo** (30, 60 ou 120): o FPS em que você travou o jogo. O FrameGen escolhe
-     sozinho o multiplicador que cabe no seu monitor e mostra quantos FPS chegam na tela.
-   - **Multiplicador** (2x, 3x, 4x), se quiser mudar o escolhido.
+   - **FPS do jogo** (30, 60 ou 120): o FPS em que você travou o jogo. O FrameGen usa esse
+     valor para espaçar os quadros gerados com o intervalo exato.
+   - **Multiplicador**: **Auto** (padrão, um quadro por refresh do monitor, o mais fluido)
+     ou fixo em 2x, 3x ou 4x.
    - **Gerador**: **Desempenho** (mais leve), **Equilibrado** ou **Qualidade** (padrão, menos distorção).
    A janela mostra o FPS base e o de saída em tempo real, a placa de vídeo detectada
    (fabricante, driver, memória, feature level do Direct3D), o monitor (resolução e Hz)
-   e o limite de FPS recomendado para o multiplicador escolhido.
+   e quantos FPS chegam na tela.
 4. Volte ao jogo. Os atalhos globais continuam funcionando:
 
 | Atalho | Função |
 |---|---|
 | `Ctrl+Alt+F` | Liga/desliga |
-| `Ctrl+Alt+2` / `3` / `4` | Multiplicador 2x / 3x / 4x |
+| `Ctrl+Alt+1` | Multiplicador Auto (um quadro por refresh do monitor) |
+| `Ctrl+Alt+2` / `3` / `4` | Multiplicador fixo 2x / 3x / 4x |
 | `Ctrl+Alt+G` | Troca o gerador (Desempenho / Equilibrado / Qualidade) |
 | `Ctrl+Alt+V` | Mostra os vetores de movimento (debug) |
 | `Ctrl+Alt+Q` | Sair |
@@ -54,9 +56,10 @@ Captura (Desktop Duplication)
   → luminância em 1/2 → pirâmide 1/4, 1/8, 1/16          (CS_Luma, CS_Down)
   → busca de movimento por blocos 8x8, do grosso pro fino (CS_Motion)
   → mediana 3x3 para limpar vetores errados                (CS_Median)
-  → para t = 1/N … (N-1)/N: escolhe por pixel o melhor vetor entre
-    2, 5 ou 8 candidatos (conforme o gerador) e mistura o anterior e o
-    atual deslocados por ele, com tratamento de oclusão    (PS_Interp)
+  → a cada refresh do monitor (WaitForVBlank), calcula a posição t
+    no tempo em que o quadro vai aparecer, escolhe por pixel o melhor
+    vetor entre 2, 5 ou 8 candidatos (conforme o gerador) e mistura o
+    anterior e o atual deslocados por ele                  (PS_Interp)
   → overlay DirectComposition, excluído da própria captura
 ```
 Otimizações ativadas automaticamente: o feature level mais alto que a placa suporta

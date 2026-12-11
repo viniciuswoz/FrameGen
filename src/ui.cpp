@@ -62,7 +62,7 @@ static const float kBodyY = 124.0f;         // onde comecam as colunas, abaixo d
 static const float kLabelH = 22.0f;         // titulo de secao acima de cada bloco
 
 // Elementos clicaveis
-enum Hit { H_NONE, H_CLOSE, H_MIN, H_MAIN, H_SEG2, H_SEG3, H_SEG4, H_DEBUG, H_GEN0, H_GEN1, H_GEN2,
+enum Hit { H_NONE, H_CLOSE, H_MIN, H_MAIN, H_SEGA, H_SEG2, H_SEG3, H_SEG4, H_DEBUG, H_GEN0, H_GEN1, H_GEN2,
            H_FPS0, H_FPS1, H_FPS2, H_COUNT };
 
 static D2D1_RECT_F R(float x, float y, float w, float h) { return D2D1::RectF(x, y, x + w, y + h); }
@@ -289,6 +289,13 @@ static void Section(const wchar_t* title, const wchar_t* hint, float x, float bl
     if (hint) Text(hint, fSectionR.Get(), r, Hex(0x5E5A6E));
 }
 
+// Posicao no seletor do multiplicador: Auto, 2x, 3x, 4x
+static int MultIndex()
+{
+    const int m = gState.multiplier.load();
+    return m <= 0 ? 0 : std::clamp(m - 1, 1, 3);
+}
+
 static int FpsIndex()
 {
     const int f = gState.baseFps.load();
@@ -304,11 +311,12 @@ static const wchar_t* GeneratorLabel()
     }
 }
 
-// Controle segmentado de 3 opcoes com indicador deslizante (pos = 0..2, animado)
-static void Segmented(D2D1_RECT_F r, const wchar_t* const labels[3], float pos, int firstHit, IDWriteTextFormat* fmt)
+// Controle segmentado com indicador deslizante (pos = 0..count-1, animado)
+static void Segmented(D2D1_RECT_F r, const wchar_t* const* labels, int count, float pos, int firstHit,
+                      IDWriteTextFormat* fmt)
 {
     gRt->FillRoundedRectangle(D2D1::RoundedRect(r, 12, 12), B(Hex(kCard)));
-    const float pad = 4, sw = (r.right - r.left - 2 * pad) / 3;
+    const float pad = 4, sw = (r.right - r.left - 2 * pad) / count;
     D2D1_RECT_F ind = R(r.left + pad + sw * pos, r.top + pad, sw, r.bottom - r.top - 2 * pad);
     D2D1_GRADIENT_STOP stops[2] = {{0.0f, Hex(kAccent)}, {1.0f, Hex(0x7C3AED)}};
     ComPtr<ID2D1GradientStopCollection> sc;
@@ -319,7 +327,7 @@ static void Segmented(D2D1_RECT_F r, const wchar_t* const labels[3], float pos, 
         sc.Get(), &lg);
     if (lg) gRt->FillRoundedRectangle(D2D1::RoundedRect(ind, 9, 9), lg.Get());
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < count; i++) {
         D2D1_RECT_F cell = R(r.left + pad + sw * i, r.top, sw, r.bottom - r.top);
         float sel = std::max(0.0f, 1.0f - std::fabs(pos - i));
         D2D1_COLOR_F c = Mix(Mix(Hex(kTextDim), Hex(kText), aHover[firstHit + i] * 0.7f), Hex(0xFFFFFF), sel);
@@ -383,7 +391,9 @@ static void Paint()
     Text(L"FrameGen", fTitleL.Get(), R(hx, 50, 300, 30), Hex(kText));
     {
         wchar_t s[64];
-        if (on) swprintf(s, 64, L"Ativo \u00B7 %dx \u00B7 %ls", mult, GeneratorLabel());
+        wchar_t ml[8];
+        if (mult == 0) swprintf(ml, 8, L"Auto"); else swprintf(ml, 8, L"%dx", mult);
+        if (on) swprintf(s, 64, L"Ativo \u00B7 %ls \u00B7 %ls", ml, GeneratorLabel());
         else    swprintf(s, 64, L"Desligado");
         gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx + 4, 91), 3.5f, 3.5f),
                          B(Mix(Hex(0x55506A), Hex(kAccentHi), aGlow)));
@@ -398,10 +408,10 @@ static void Paint()
     Text(L"Ctrl+Alt+F", fSub.Get(), R(kMainCard.left + 18, kMainCard.top + 33, 220, 18), Hex(kTextDim));
     Switch(kMainCard.right - 18 - 51, kMainCard.top + (64 - 31) / 2, 51, 31, aMain);
 
-    Section(L"MULTIPLICADOR", L"Ctrl+Alt+2/3/4", kColL, kSeg.top);
+    Section(L"MULTIPLICADOR", L"Ctrl+Alt+1/2/3/4", kColL, kSeg.top);
     {
-        const wchar_t* labels[3] = {L"2x", L"3x", L"4x"};
-        Segmented(kSeg, labels, aSeg, H_SEG2, fSeg.Get());
+        const wchar_t* labels[4] = {L"Auto", L"2x", L"3x", L"4x"};
+        Segmented(kSeg, labels, 4, aSeg, H_SEGA, fSeg.Get());
     }
 
     {
@@ -410,7 +420,7 @@ static void Paint()
         const int g = std::clamp(gState.generator.load(), 0, 2);
         Section(L"GERADOR", hints[g], kColR, kGen.top);
         const wchar_t* labels[3] = {L"Desempenho", L"Equilibrado", L"Qualidade"};
-        Segmented(kGen, labels, aGen, H_GEN0, fSegSmall.Get());
+        Segmented(kGen, labels, 3, aGen, H_GEN0, fSegSmall.Get());
     }
 
     Section(L"AVAN\u00C7ADO", L"Ctrl+Alt+V", kColL, kDebugCard.top);
@@ -444,25 +454,29 @@ static void Paint()
     Section(L"FPS DO JOGO", L"trave no jogo ou no Radeon Chill", kColL, kFpsSeg.top);
     {
         const wchar_t* labels[3] = {L"30", L"60", L"120"};
-        Segmented(kFpsSeg, labels, aFps, H_FPS0, fSeg.Get());
+        Segmented(kFpsSeg, labels, 3, aFps, H_FPS0, fSeg.Get());
     }
 
     // Resultado: quantos FPS chegam na tela com o multiplicador atual
     {
         const unsigned hz = gSysInfo.refreshHz;
         const unsigned base = (unsigned)gState.baseFps.load();
-        const unsigned outFps = base * (unsigned)mult;
-        const bool over = outFps > hz + hz / 50;
+        const unsigned raw = mult == 0 ? hz : base * (unsigned)mult;
+        const unsigned outFps = std::min(raw, hz);
+        // Abaixo da taxa do monitor, alguns refreshes repetem o quadro: menos fluido
+        const bool under = raw + hz / 50 < hz;
         gRt->FillRoundedRectangle(D2D1::RoundedRect(kTip, 10, 10), B(Hex(kAccent, 0.08f)));
         gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kTip.left + 16, (kTip.top + kTip.bottom) / 2), 3.0f, 3.0f),
-                         B(over ? Hex(0xF0A35E) : Hex(kAccentHi)));
+                         B(under ? Hex(0xF0A35E) : Hex(kAccentHi)));
         wchar_t tip[96];
-        if (over) swprintf(tip, 96, L"%u FPS passa do monitor", outFps);
-        else      swprintf(tip, 96, L"Na tela: %u FPS", outFps);
+        swprintf(tip, 96, under ? L"Na tela: %u FPS (menos fluido)" : L"Na tela: %u FPS", outFps);
         Text(tip, fSub.Get(), D2D1::RectF(kTip.left + 28, kTip.top, kTip.right - 12, kTip.bottom),
-             over ? Hex(0xF5C89A) : Hex(0xC4B5FD));
-        wchar_t calc[48];
-        swprintf(calc, 48, L"%u \u00D7 %dx \u00B7 monitor %u Hz", base, mult, hz);
+             under ? Hex(0xF5C89A) : Hex(0xC4B5FD));
+        wchar_t calc[64];
+        if (mult == 0)      swprintf(calc, 64, L"1 quadro por refresh \u00B7 %u Hz", hz);
+        else if (under)     swprintf(calc, 64, L"Auto daria %u FPS", hz);
+        else if (raw > hz)  swprintf(calc, 64, L"%u \u00D7 %dx, limitado a %u Hz", base, mult, hz);
+        else                swprintf(calc, 64, L"%u \u00D7 %dx \u00B7 monitor %u Hz", base, mult, hz);
         Text(calc, fRowValue.Get(), D2D1::RectF(kTip.left + 28, kTip.top, kTip.right - 14, kTip.bottom), Hex(0x6E6A80));
     }
 
@@ -516,7 +530,7 @@ static bool StepAnimations()
     step(aMain,  gState.enabled.load() ? 1.0f : 0.0f);
     step(aGlow,  gState.enabled.load() ? 1.0f : 0.0f);
     step(aDebug, gState.debugFlow.load() ? 1.0f : 0.0f);
-    step(aSeg,   float(std::clamp(gState.multiplier.load(), 2, 4) - 2));
+    step(aSeg,   float(MultIndex()));
     step(aGen,   float(std::clamp(gState.generator.load(), 0, 2)));
     step(aFps,   float(FpsIndex()));
     for (int i = 0; i < H_COUNT; i++) step(aHover[i], (gHover == i && i != H_NONE) ? 1.0f : 0.0f);
@@ -552,9 +566,8 @@ static int HitTest(float x, float y)
         return H_GEN0 + std::clamp(int((x - kGen.left) / sw), 0, 2);
     }
     if (In(kSeg, x, y)) {
-        float sw = (kSeg.right - kSeg.left) / 3;
-        int i = std::clamp(int((x - kSeg.left) / sw), 0, 2);
-        return H_SEG2 + i;
+        float sw = (kSeg.right - kSeg.left) / 4;
+        return H_SEGA + std::clamp(int((x - kSeg.left) / sw), 0, 3);
     }
     return H_NONE;
 }
@@ -571,6 +584,7 @@ static void Activate(int hit)
     case H_CLOSE: Command(CMD_QUIT); DestroyWindow(gUi); break;
     case H_MIN:   ShowWindow(gUi, SW_MINIMIZE); break;
     case H_MAIN:  Command(CMD_TOGGLE); break;
+    case H_SEGA:  Command(CMD_XAUTO); break;
     case H_SEG2:  Command(CMD_X2); break;
     case H_SEG3:  Command(CMD_X3); break;
     case H_SEG4:  Command(CMD_X4); break;
@@ -745,7 +759,7 @@ static DWORD WINAPI UiThread(LPVOID)
     // Comeca ja no estado atual, sem animar
     aMain = aGlow = gState.enabled ? 1.0f : 0.0f;
     aDebug = gState.debugFlow ? 1.0f : 0.0f;
-    aSeg = float(std::clamp(gState.multiplier.load(), 2, 4) - 2);
+    aSeg = float(MultIndex());
     aGen = float(std::clamp(gState.generator.load(), 0, 2));
     aFps = float(FpsIndex());
 

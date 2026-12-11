@@ -10,6 +10,25 @@ tag, adicione a seção dela aqui no topo, no mesmo formato:
 - **🐛 Correções:** bugs corrigidos (se houver)
 - Link "Mudanças desde a vA.B.C" comparando com a versão anterior
 
+## v0.2.4 — Movimento mais fluido
+
+### ⚡ Fluidez
+- **Quadros sincronizados com o monitor**: antes, cada quadro era enviado num horário calculado a partir da chegada do quadro do jogo, sem esperar o refresh. Quando dois caíam no mesmo refresh, o Windows descartava um e o seguinte repetia o anterior, o que dava trancos. Agora o FrameGen espera cada refresh e manda exatamente um quadro
+- **Cada quadro mostra o instante certo**: a posição do quadro gerado entre os dois reais é calculada pelo momento em que ele vai aparecer na tela, em vez de frações fixas (1/2, 1/3…). Um atraso que se ajusta sozinho mantém a exibição sempre entre os dois quadros reais
+- Quando o jogo para (menu, carregamento), o FrameGen deixa de gerar quadros em vez de interpolar uma pausa longa
+
+### ✨ Adicionado
+- **Multiplicador "Auto"** (novo padrão, `Ctrl+Alt+1`): gera um quadro para cada refresh do monitor, seja qual for o FPS do jogo. É o modo mais fluido
+- Com multiplicador fixo abaixo da taxa do monitor, a faixa de resultado avisa *"menos fluido"* e mostra quantos FPS o Auto daria
+
+### 🔄 Mudanças
+- "FPS do jogo" não troca mais o multiplicador sozinho; ele serve para o FrameGen espaçar os quadros pelo intervalo exato do jogo
+- O atraso de entrada aumenta cerca de 7 ms em relação à v0.2.3, por causa da sincronização com o refresh
+
+Numa simulação de 20 s com o jogo a 60 FPS (±1 ms de variação) e monitor de 160 Hz, a variação do atraso entre quadros caiu de 2,8 ms para 0,8 ms, e os refreshes com quadro repetido caíram de 25% para 0%.
+
+**Mudanças desde a v0.2.3:** https://github.com/viniciuswoz/FrameGen/compare/v0.2.3...v0.2.4
+
 ## v0.2.3 — Escolha do gerador
 
 ### ✨ Adicionado

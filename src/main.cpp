@@ -328,28 +328,24 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
 // ---------------------------------------------------------------------------
 // Os mesmos ids servem para os atalhos e para os cliques da janela (ui.h)
 enum { HK_TOGGLE = CMD_TOGGLE, HK_X2 = CMD_X2, HK_X3 = CMD_X3, HK_X4 = CMD_X4,
-       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT, HK_GEN_NEXT = CMD_GEN_NEXT };
+       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT, HK_GEN_NEXT = CMD_GEN_NEXT, HK_XAUTO = CMD_XAUTO };
 
 static const char* GeneratorName(int g)
 {
     return g == GEN_FAST ? "Desempenho" : g == GEN_BALANCED ? "Equilibrado" : "Qualidade";
 }
-// Maior multiplicador cuja saida (fps x N) cabe na taxa do monitor (2% de folga).
-// Se nem 2x cabe, fica em 2x.
-static int BestMultiplier(int fps)
-{
-    const unsigned hz = gSysInfo.refreshHz ? gSysInfo.refreshHz : 60;
-    int best = 2;
-    for (int m = 2; m <= 4; m++)
-        if (fps * m <= hz * 1.02) best = m;
-    return best;
-}
+// FPS em que o usuario travou o jogo: usado para espacar os quadros com o
+// intervalo exato quando o jogo de fato roda nele
 static void SetBaseFps(int fps)
 {
     gState.baseFps = fps;
-    gMultiplier = BestMultiplier(fps);
-    printf("FPS do jogo: %d -> multiplicador %dx (%d FPS na tela, monitor %u Hz)\n",
-           fps, gMultiplier.load(), fps * gMultiplier.load(), gSysInfo.refreshHz);
+    printf("FPS do jogo: %d (monitor %u Hz)\n", fps, gSysInfo.refreshHz);
+}
+static void SetMultiplier(int m)
+{
+    gMultiplier = m;
+    if (m == 0) printf("Multiplicador: Auto (um quadro por refresh do monitor)\n");
+    else        printf("Multiplicador: %dx\n", m);
 }
 
 static void SetGenerator(int g)
@@ -376,9 +372,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_HOTKEY:
         switch ((int)w) {
         case HK_TOGGLE: SetEnabled(!gEnabled); break;
-        case HK_X2: gMultiplier = 2; printf("Multiplicador: 2x\n"); break;
-        case HK_X3: gMultiplier = 3; printf("Multiplicador: 3x\n"); break;
-        case HK_X4: gMultiplier = 4; printf("Multiplicador: 4x\n"); break;
+        case HK_XAUTO: SetMultiplier(0); break;
+        case HK_X2: SetMultiplier(2); break;
+        case HK_X3: SetMultiplier(3); break;
+        case HK_X4: SetMultiplier(4); break;
         case HK_DEBUG: gDebugFlow = !gDebugFlow; printf("Visualizar fluxo: %s\n", gDebugFlow ? "sim" : "nao"); break;
         case HK_QUIT: gRunning = false; break;
         case CMD_GEN_FAST:     SetGenerator(GEN_FAST); break;
@@ -419,6 +416,7 @@ static void CreateOverlay(const RECT& r)
 
     const UINT mod = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
     RegisterHotKey(gHwnd, HK_TOGGLE, mod, 'F');
+    RegisterHotKey(gHwnd, HK_XAUTO, mod, '1');
     RegisterHotKey(gHwnd, HK_X2, mod, '2');
     RegisterHotKey(gHwnd, HK_X3, mod, '3');
     RegisterHotKey(gHwnd, HK_X4, mod, '4');
@@ -613,16 +611,29 @@ int main(int argc, char** argv)
     if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
 
     printf("=== FrameGen ===\n"
-           "Ctrl+Alt+F liga/desliga | Ctrl+Alt+2/3/4 multiplicador | "
+           "Ctrl+Alt+F liga/desliga | Ctrl+Alt+1 Auto, 2/3/4 multiplicador | "
            "Ctrl+Alt+V ver fluxo | Ctrl+Alt+G gerador | Ctrl+Alt+Q sair\n"
            "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
 
     InitD3D();
-    SetBaseFps(gState.baseFps);              // multiplicador inicial conforme o monitor
     UiStart(gHwnd);
     while (gRunning && !StartDuplication()) Sleep(500);
 
-    double lastRealTime = 0, dtAvg = 1.0 / 60.0;
+    // Ritmo sincronizado com o monitor:
+    //  - a cada vblank pegamos o quadro novo do jogo (se houver) sem esperar;
+    //  - decidimos se este vblank recebe um quadro (cadencia = FPS base x multiplicador,
+    //    limitada a taxa do monitor) e
+    //  - geramos o quadro na posicao de tempo EXATA em que ele vai aparecer na tela
+    //    (proximo vblank), atrasada de "lag" para ficar entre os dois quadros reais.
+    //  Assim cada quadro mostra o movimento certo para o instante em que e exibido,
+    //  e nenhum quadro e descartado por cair no mesmo refresh que outro.
+    double tPrev = 0, tCur = 0;           // instantes (s) dos dois ultimos quadros reais
+    double dtSmooth = 1.0 / 60.0;         // intervalo medio entre quadros reais
+    double lag = -1;                      // atraso de exibicao (ajusta sozinho)
+    double phase = 1.0;                   // acumulador da cadencia de saida
+    bool   haveMotion = false;            // ja temos dois quadros e o fluxo entre eles
+    bool   shownFinal = false;            // ja mostramos o quadro real (t = 1)
+    bool   haveFrame = false;
     double statT0 = NowSec(); int statReal = 0, statOut = 0;
 
     while (gRunning) {
@@ -630,74 +641,95 @@ int main(int argc, char** argv)
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
-        if (!gEnabled) { Sleep(10); continue; }
+        if (!gEnabled) { Sleep(10); haveMotion = false; haveFrame = false; tCur = 0; continue; }
 
-        // 1) Espera um quadro novo do monitor
+        // 1) Espera o proximo refresh do monitor
+        const double refresh = 1.0 / std::max(30u, gSysInfo.refreshHz);
+        const double before = NowSec();
+        if (FAILED(gOutput->WaitForVBlank())) WaitUntil(before + refresh);
+        const double vblank = NowSec();
+
+        // 2) Pega o quadro novo do jogo, se houver (sem esperar)
         DXGI_OUTDUPL_FRAME_INFO fi;
         ComPtr<IDXGIResource> res;
-        HRESULT hr = gDupl->AcquireNextFrame(50, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
+        HRESULT hr = gDupl->AcquireNextFrame(0, &fi, &res);
         if (hr == DXGI_ERROR_ACCESS_LOST) {    // troca de resolucao, UAC, etc.
             while (gRunning && !StartDuplication()) Sleep(200);
-            gResetHistory = true;
+            gResetHistory = true; haveMotion = false; haveFrame = false; tCur = 0;
             continue;
         }
-        if (FAILED(hr)) Fail("AcquireNextFrame", hr);
+        if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) Fail("AcquireNextFrame", hr);
 
-        // So o mouse mexeu, ou nada mudou na imagem: ignora
-        if (fi.LastPresentTime.QuadPart == 0 || fi.TotalMetadataBufferSize == 0) {
-            gDupl->ReleaseFrame();
-            continue;
+        if (hr == S_OK) {
+            // So o mouse mexeu, ou nada mudou na imagem: ignora
+            if (fi.LastPresentTime.QuadPart == 0 || fi.TotalMetadataBufferSize == 0) {
+                gDupl->ReleaseFrame();
+            } else {
+                ComPtr<ID3D11Texture2D> frame;
+                res.As(&frame);
+                D3D11_TEXTURE2D_DESC fd; frame->GetDesc(&fd);
+                if (fd.Width != gW || fd.Height != gH) CreateSizedResources(fd.Width, fd.Height, fd.Format);
+
+                gCur ^= 1;
+                gCtx->CopyResource(gCap[gCur].tex.Get(), frame.Get());
+                gDupl->ReleaseFrame();
+                frame.Reset();
+                BuildPyramid(gCur);
+                statReal++;
+
+                const double tReal = double(fi.LastPresentTime.QuadPart) / gQpcFreq;
+                const double d = tReal - tCur;
+                if (gResetHistory || !haveFrame || d <= 0 || d > 0.25) {
+                    // Primeiro quadro, ou o jogo parou por um tempo: recomeca sem interpolar
+                    gResetHistory = false;
+                    haveMotion = false;
+                    tPrev = tCur = tReal;
+                } else {
+                    tPrev = tCur; tCur = tReal;
+                    dtSmooth = dtSmooth * 0.9 + std::clamp(d, 1.0 / 360.0, 0.1) * 0.1;
+                    EstimateMotion(gCur ^ 1, gCur);
+                    haveMotion = true;
+
+                    // Ajusta o atraso para que, quando um quadro real chega, a exibicao
+                    // esteja logo no comeco do intervalo [tPrev, tCur]
+                    if (lag < 0) lag = dtSmooth + 1.5 * refresh;
+                    const double showAt = vblank + refresh - lag;
+                    const double err = (showAt - tPrev) - 0.1 * refresh;
+                    lag = std::clamp(lag + 0.15 * err, refresh, 0.2);
+                }
+                haveFrame = true;
+                shownFinal = false;
+            }
         }
+        if (!haveFrame) continue;
 
-        ComPtr<ID3D11Texture2D> frame;
-        res.As(&frame);
-        D3D11_TEXTURE2D_DESC fd; frame->GetDesc(&fd);
-        if (fd.Width != gW || fd.Height != gH) CreateSizedResources(fd.Width, fd.Height, fd.Format);
-
-        // 2) Copia para o nosso buffer e libera o quadro da captura
-        int prev = gCur; gCur ^= 1; int cur = gCur;
-        gCtx->CopyResource(gCap[cur].tex.Get(), frame.Get());
-        gDupl->ReleaseFrame();
-        frame.Reset(); res.Reset();
-
-        // 3) Intervalo medio entre quadros reais (para espacar os gerados)
-        double tReal = double(fi.LastPresentTime.QuadPart) / gQpcFreq;
-        if (lastRealTime > 0) {
-            double d = std::clamp(tReal - lastRealTime, 1.0 / 360.0, 0.1);
-            dtAvg = dtAvg * 0.8 + d * 0.2;
-        }
-        lastRealTime = tReal;
-        statReal++;
-
-        BuildPyramid(cur);
-        if (gResetHistory) {                   // sem quadro anterior valido ainda
-            gResetHistory = false;
-            DrawFrame(cur, cur, 1.0f, 2);
-            gSwap->Present(0, 0); statOut++;
-            continue;
-        }
-        EstimateMotion(prev, cur);
-
-        // 4) Mostra N-1 quadros gerados e depois o real, espacados no tempo.
-        //    Se o jogo esta travado no FPS que o usuario informou (medido dentro
-        //    de 25%), usa o intervalo exato 1/FPS: o ritmo fica mais regular do
-        //    que com a media medida, que oscila a cada quadro.
-        double dt = dtAvg;
+        // 3) Cadencia de saida. Auto (padrao): um quadro por refresh, o mais fluido.
+        //    Fixo: FPS base x multiplicador, no maximo um por refresh; abaixo da taxa
+        //    do monitor alguns refreshes repetem o quadro anterior.
+        //    Se o jogo esta travado no FPS que o usuario informou (dentro de 25%), usa o
+        //    valor exato, que e mais estavel que a media medida.
+        double dt = dtSmooth;
         const int baseFps = gState.baseFps;
-        if (baseFps > 0) {
-            const double target = 1.0 / baseFps;
-            if (std::fabs(dtAvg - target) < target * 0.25) dt = target;
+        if (baseFps > 0 && std::fabs(dt - 1.0 / baseFps) < 0.25 / baseFps) dt = 1.0 / baseFps;
+        const int mult = gMultiplier;
+        const double target = mult == 0 ? 1.0 / refresh : std::min(double(mult) / dt, 1.0 / refresh);
+        phase += target * refresh;
+        if (phase < 1.0) continue;               // este refresh fica com o quadro anterior
+        phase = std::min(phase - 1.0, 1.0);
+
+        // 4) Gera o quadro para o instante em que ele vai aparecer (proximo refresh)
+        float t = 1.0f;
+        if (haveMotion && tCur > tPrev) {
+            const double showAt = vblank + refresh - (lag < 0 ? dt + 1.5 * refresh : lag);
+            t = float(std::clamp((showAt - tPrev) / (tCur - tPrev), 0.0, 1.0));
         }
-        const int n = gMultiplier;
-        const double start = NowSec();
-        for (int k = 1; k < n; k++) {
-            DrawFrame(prev, cur, float(k) / n, 0);
-            WaitUntil(start + (k - 1) * dt / n);
-            gSwap->Present(0, 0); statOut++;
+        if (t >= 0.999f) {
+            if (shownFinal) continue;            // jogo parado: nao ha nada novo a mostrar
+            DrawFrame(gCur, gCur, 1.0f, 2);
+            shownFinal = true;
+        } else {
+            DrawFrame(gCur ^ 1, gCur, t, 0);
         }
-        DrawFrame(prev, cur, 1.0f, 2);
-        WaitUntil(start + (n - 1) * dt / n);
         gSwap->Present(0, 0); statOut++;
 
         // Garante que o overlay continua por cima e mostra estatisticas
@@ -705,7 +737,8 @@ int main(int argc, char** argv)
         if (now - statT0 >= 1.0) {
             float fb = float(statReal / (now - statT0)), fo = float(statOut / (now - statT0));
             gState.fpsBase = fb; gState.fpsOut = fo;
-            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (%dx)   ", fb, fo, n);
+            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (multiplicador %d, atraso %.1f ms)   ",
+                   fb, fo, gMultiplier.load(), lag * 1000.0);
             fflush(stdout);
             statReal = statOut = 0; statT0 = now;
             SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
