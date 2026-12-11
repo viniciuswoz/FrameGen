@@ -63,7 +63,7 @@ static const float kLabelH = 22.0f;         // titulo de secao acima de cada blo
 
 // Elementos clicaveis
 enum Hit { H_NONE, H_CLOSE, H_MIN, H_MAIN, H_SEGA, H_SEG2, H_SEG3, H_SEG4, H_DEBUG, H_GEN0, H_GEN1, H_GEN2,
-           H_FPS0, H_FPS1, H_FPS2, H_COUNT };
+           H_FPS0, H_FPS1, H_FPS2, H_FPSDN, H_FPSUP, H_OSD, H_COUNT };
 
 static D2D1_RECT_F R(float x, float y, float w, float h) { return D2D1::RectF(x, y, x + w, y + h); }
 
@@ -76,8 +76,13 @@ static const D2D1_RECT_F   kLogoRect  = R(M, 50, kLogo, kLogo);
 // Coluna da esquerda (ritmo): liga/desliga, FPS do jogo, multiplicador e o
 // resultado na tela, e a opcao avancada embaixo
 static const D2D1_RECT_F   kMainCard  = R(kColL, kBodyY + kLabelH, kColW, 64);
-static const D2D1_RECT_F   kFpsSeg    = R(kColL, kMainCard.bottom + 16 + kLabelH, kColW, 40);
+static const float         kStepW     = 128.0f;   // seletor − valor + do FPS livre
+static const D2D1_RECT_F   kFpsSeg    = R(kColL, kMainCard.bottom + 16 + kLabelH, kColW - kStepW - 8, 40);
+static const D2D1_RECT_F   kFpsStep   = R(kColL + kColW - kStepW, kFpsSeg.top, kStepW, 40);
+static const D2D1_RECT_F   kFpsDn     = R(kFpsStep.left, kFpsStep.top, 40, 40);
+static const D2D1_RECT_F   kFpsUp     = R(kFpsStep.right - 40, kFpsStep.top, 40, 40);
 static const D2D1_RECT_F   kSeg       = R(kColL, kFpsSeg.bottom + 16 + kLabelH, kColW, 40);
+static const float         kAdvRowH   = 50.0f;    // cada linha do cartao "Avancado"
 static const D2D1_RECT_F   kTip       = R(kColL, kSeg.bottom + 10, kColW, 34);
 
 // Coluna da direita: taxa de quadros, gerador, placa de video
@@ -97,10 +102,10 @@ static void ComputeLayout()
     gGpuRows = gSysInfo.otherGpu[0] ? 5 : 4;
     const float gpuTop = kGen.bottom + 16 + kLabelH;
     const float gpuContent = gpuTop + 52 + gGpuRows * kRowH + 10;
-    const float debugMin = kTip.bottom + 16 + kLabelH + 50;
+    const float debugMin = kTip.bottom + 16 + kLabelH + 2 * kAdvRowH;
     const float bottom = std::max(gpuContent, debugMin);
     kGpuCard   = D2D1::RectF(kColR, gpuTop, kColR + kColW, bottom);
-    kDebugCard = D2D1::RectF(kColL, bottom - 50, kColL + kColW, bottom);
+    kDebugCard = D2D1::RectF(kColL, bottom - 2 * kAdvRowH, kColL + kColW, bottom);
     H = bottom + M;
 }
 
@@ -128,14 +133,15 @@ static ComPtr<IDWriteInlineObject> gEllipsis;
 
 static float gDpi = 96.0f;
 static int   gHover = H_NONE, gPressed = H_NONE;
+static int   gRepeatCount = 0;           // quantas repeticoes ao segurar \u2212/+
 static bool  gTracking = false;
 
 // Animacoes (0..1 ou indice continuo)
-static float aMain = 0, aDebug = 0, aSeg = 0, aGen = 0, aFps = 0, aGlow = 0;
+static float aMain = 0, aDebug = 0, aSeg = 0, aGen = 0, aFps = 0, aGlow = 0, aFpsSel = 1, aOsd = 1;
 static float aHover[H_COUNT] = {};
 static LARGE_INTEGER gLastTick = {};
 static bool  gAnimating = false;
-enum { TIMER_STATS = 1, TIMER_ANIM = 2 };
+enum { TIMER_STATS = 1, TIMER_ANIM = 2, TIMER_REPEAT = 3 };
 
 static float Scale() { return gDpi / 96.0f; }
 
@@ -296,10 +302,18 @@ static int MultIndex()
     return m <= 0 ? 0 : std::clamp(m - 1, 1, 3);
 }
 
-static int FpsIndex()
+// Botao de preset que corresponde ao FPS atual (-1 = valor livre)
+static int FpsPreset()
 {
     const int f = gState.baseFps.load();
-    return f <= 30 ? 0 : (f <= 60 ? 1 : 2);
+    return f == 30 ? 0 : f == 60 ? 1 : f == 120 ? 2 : -1;
+}
+static int gFpsLastPreset = 1;             // onde o indicador fica (apagado) com valor livre
+static int FpsIndex()
+{
+    const int p = FpsPreset();
+    if (p >= 0) gFpsLastPreset = p;
+    return gFpsLastPreset;
 }
 
 static const wchar_t* GeneratorLabel()
@@ -313,7 +327,7 @@ static const wchar_t* GeneratorLabel()
 
 // Controle segmentado com indicador deslizante (pos = 0..count-1, animado)
 static void Segmented(D2D1_RECT_F r, const wchar_t* const* labels, int count, float pos, int firstHit,
-                      IDWriteTextFormat* fmt)
+                      IDWriteTextFormat* fmt, float selAlpha = 1.0f)
 {
     gRt->FillRoundedRectangle(D2D1::RoundedRect(r, 12, 12), B(Hex(kCard)));
     const float pad = 4, sw = (r.right - r.left - 2 * pad) / count;
@@ -325,11 +339,11 @@ static void Segmented(D2D1_RECT_F r, const wchar_t* const* labels, int count, fl
     gRt->CreateLinearGradientBrush(
         D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, ind.top), D2D1::Point2F(0, ind.bottom)),
         sc.Get(), &lg);
-    if (lg) gRt->FillRoundedRectangle(D2D1::RoundedRect(ind, 9, 9), lg.Get());
+    if (lg) { lg->SetOpacity(selAlpha); gRt->FillRoundedRectangle(D2D1::RoundedRect(ind, 9, 9), lg.Get()); }
 
     for (int i = 0; i < count; i++) {
         D2D1_RECT_F cell = R(r.left + pad + sw * i, r.top, sw, r.bottom - r.top);
-        float sel = std::max(0.0f, 1.0f - std::fabs(pos - i));
+        float sel = std::max(0.0f, 1.0f - std::fabs(pos - i)) * selAlpha;
         D2D1_COLOR_F c = Mix(Mix(Hex(kTextDim), Hex(kText), aHover[firstHit + i] * 0.7f), Hex(0xFFFFFF), sel);
         Text(labels[i], fmt, cell, c);
     }
@@ -423,11 +437,17 @@ static void Paint()
         Segmented(kGen, labels, 3, aGen, H_GEN0, fSegSmall.Get());
     }
 
-    Section(L"AVAN\u00C7ADO", L"Ctrl+Alt+V", kColL, kDebugCard.top);
-    Card(kDebugCard, 16, aHover[H_DEBUG]);
-    Text(L"Mostrar vetores de movimento", fBody.Get(),
-         R(kDebugCard.left + 18, kDebugCard.top, 240, kDebugCard.bottom - kDebugCard.top), Hex(kText));
-    Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (50 - 24) / 2, 40, 24, aDebug);
+    Section(L"AVAN\u00C7ADO", L"Ctrl+Alt+I / V", kColL, kDebugCard.top);
+    Card(kDebugCard, 16, std::max(aHover[H_OSD], aHover[H_DEBUG]));
+    {
+        const float y0 = kDebugCard.top, y1 = y0 + kAdvRowH;
+        Text(L"Indicador no jogo", fBody.Get(), R(kDebugCard.left + 18, y0, 240, kAdvRowH), Hex(kText));
+        Switch(kDebugCard.right - 18 - 40, y0 + (kAdvRowH - 24) / 2, 40, 24, aOsd);
+        gRt->FillRectangle(D2D1::RectF(kDebugCard.left + 18, y1 - 0.5f, kDebugCard.right - 18, y1 + 0.5f),
+                           B(Hex(0xFFFFFF, 0.06f)));
+        Text(L"Mostrar vetores de movimento", fBody.Get(), R(kDebugCard.left + 18, y1, 240, kAdvRowH), Hex(kText));
+        Switch(kDebugCard.right - 18 - 40, y1 + (kAdvRowH - 24) / 2, 40, 24, aDebug);
+    }
 
     // ---------------- Coluna da direita ----------------
     {
@@ -465,7 +485,25 @@ static void Paint()
     Section(L"FPS DO JOGO", L"trave no jogo ou no Radeon Chill", kColL, kFpsSeg.top);
     {
         const wchar_t* labels[3] = {L"30", L"60", L"120"};
-        Segmented(kFpsSeg, labels, 3, aFps, H_FPS0, fSeg.Get());
+        Segmented(kFpsSeg, labels, 3, aFps, H_FPS0, fSeg.Get(), aFpsSel);
+
+        // Valor livre: − 72 +  (clique, segure ou use a roda do mouse)
+        const int fps = gState.baseFps.load();
+        const bool custom = FpsPreset() < 0;
+        gRt->FillRoundedRectangle(D2D1::RoundedRect(kFpsStep, 12, 12), B(Hex(kCard)));
+        if (custom) gRt->DrawRoundedRectangle(D2D1::RoundedRect(kFpsStep, 12, 12), B(Hex(kAccent, 0.9f)), 1.5f);
+        const D2D1_RECT_F btn[2] = {kFpsDn, kFpsUp};
+        const int hits[2] = {H_FPSDN, H_FPSUP};
+        const wchar_t* glyph[2] = {L"\u2212", L"+"};
+        for (int i = 0; i < 2; i++) {
+            const bool dis = (i == 0) ? fps <= kMinBaseFps : fps >= kMaxBaseFps;
+            D2D1_RECT_F b = D2D1::RectF(btn[i].left + 4, btn[i].top + 4, btn[i].right - 4, btn[i].bottom - 4);
+            gRt->FillRoundedRectangle(D2D1::RoundedRect(b, 9, 9), B(Hex(0xFFFFFF, 0.03f + 0.07f * aHover[hits[i]])));
+            Text(glyph[i], fSeg.Get(), btn[i], dis ? Hex(0x4A4658) : Mix(Hex(kTextDim), Hex(kText), aHover[hits[i]]));
+        }
+        wchar_t v[16]; swprintf(v, 16, L"%d", fps);
+        Text(v, fSeg.Get(), D2D1::RectF(kFpsDn.right, kFpsStep.top, kFpsUp.left, kFpsStep.bottom),
+             custom ? Hex(0xFFFFFF) : Hex(kTextDim));
     }
 
     // Resultado: quantos FPS chegam na tela com o multiplicador atual
@@ -544,6 +582,8 @@ static bool StepAnimations()
     step(aSeg,   float(MultIndex()));
     step(aGen,   float(std::clamp(gState.generator.load(), 0, 2)));
     step(aFps,   float(FpsIndex()));
+    step(aFpsSel, FpsPreset() >= 0 ? 1.0f : 0.0f);
+    step(aOsd,   gState.osd.load() ? 1.0f : 0.0f);
     for (int i = 0; i < H_COUNT; i++) step(aHover[i], (gHover == i && i != H_NONE) ? 1.0f : 0.0f);
     return moving;
 }
@@ -567,7 +607,10 @@ static int HitTest(float x, float y)
     if (onDot(kClosePt)) return H_CLOSE;
     if (onDot(kMinPt))   return H_MIN;
     if (In(kMainCard, x, y))  return H_MAIN;
-    if (In(kDebugCard, x, y)) return H_DEBUG;
+    if (In(kDebugCard, x, y)) return y < kDebugCard.top + kAdvRowH ? H_OSD : H_DEBUG;
+    if (In(kFpsDn, x, y)) return H_FPSDN;
+    if (In(kFpsUp, x, y)) return H_FPSUP;
+    if (In(kFpsStep, x, y)) return H_NONE;
     if (In(kFpsSeg, x, y)) {
         float sw = (kFpsSeg.right - kFpsSeg.left) / 3;
         return H_FPS0 + std::clamp(int((x - kFpsSeg.left) / sw), 0, 2);
@@ -589,6 +632,16 @@ static void Command(int cmd)
     PostMessageW(gOverlay, WM_HOTKEY, (WPARAM)cmd, 0);
 }
 
+// Muda o FPS do jogo para um valor livre (botoes \u2212/+ e roda do mouse)
+static void StepFps(int delta)
+{
+    const int v = std::clamp(gState.baseFps.load() + delta, kMinBaseFps, kMaxBaseFps);
+    if (v == gState.baseFps.load()) return;
+    gState.baseFps = v;
+    Command(CMD_FPS_CUSTOM);
+    Animate();
+}
+
 static void Activate(int hit)
 {
     switch (hit) {
@@ -606,6 +659,7 @@ static void Activate(int hit)
     case H_FPS1:  Command(CMD_FPS60); break;
     case H_FPS2:  Command(CMD_FPS120); break;
     case H_DEBUG: Command(CMD_DEBUG); break;
+    case H_OSD:   Command(CMD_OSD); break;
     }
 }
 
@@ -665,6 +719,11 @@ static LRESULT CALLBACK UiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         float s = Scale();
         gPressed = HitTest(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
         if (gPressed != H_NONE) SetCapture(hwnd);
+        if (gPressed == H_FPSDN || gPressed == H_FPSUP) {     // age ja no clique; segurar repete
+            StepFps(gPressed == H_FPSUP ? 1 : -1);
+            gRepeatCount = 0;
+            SetTimer(hwnd, TIMER_REPEAT, 400, nullptr);
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
@@ -672,7 +731,9 @@ static LRESULT CALLBACK UiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int h = HitTest(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
         int p = gPressed;
         gPressed = H_NONE;
+        KillTimer(hwnd, TIMER_REPEAT);
         if (GetCapture() == hwnd) ReleaseCapture();
+        if (p == H_FPSDN || p == H_FPSUP) return 0;          // ja contou no clique
         if (h != H_NONE && h == p) Activate(h);
         return 0;
     }
@@ -680,10 +741,28 @@ static LRESULT CALLBACK UiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == TIMER_ANIM) {
             if (!StepAnimations()) { KillTimer(hwnd, TIMER_ANIM); gAnimating = false; }
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == TIMER_REPEAT) {
+            // Segurando \u2212/+: repete, cada vez mais rapido (de 1 em 1, depois de 5 em 5)
+            if (gPressed == H_FPSDN || gPressed == H_FPSUP) {
+                const int step = ++gRepeatCount > 12 ? 5 : 1;
+                StepFps(gPressed == H_FPSUP ? step : -step);
+                SetTimer(hwnd, TIMER_REPEAT, 70, nullptr);
+            } else KillTimer(hwnd, TIMER_REPEAT);
         } else if (wp == TIMER_STATS) {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_MOUSEWHEEL: {                       // roda sobre o FPS do jogo: +1 / -1
+        POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &p);
+        const float s = Scale(), x = p.x / s, y = p.y / s;
+        if (In(kFpsStep, x, y) || In(kFpsSeg, x, y)) {
+            const int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+            StepFps(notches != 0 ? notches : (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1));
+            return 0;
+        }
+        break;
+    }
     case WM_APP:                                // UiRefresh(): o estado mudou
         Animate();
         return 0;

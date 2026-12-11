@@ -10,19 +10,24 @@ Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também
    No modo tela cheia exclusiva o overlay não aparece por cima.
 2. Abra o `FrameGen.exe`. A pasta `shaders` precisa ficar junto dele.
 3. Na janela do FrameGen, ligue a **Geração de quadros** e escolha:
-   - **FPS do jogo** (30, 60 ou 120): o FPS em que você travou o jogo. O FrameGen usa esse
-     valor para espaçar os quadros gerados com o intervalo exato.
+   - **FPS do jogo**: o FPS em que você travou o jogo, nos botões 30, 60 e 120 ou em
+     qualquer valor de 20 a 240 no seletor **− +** (clique, segure ou use a roda do mouse).
+     O FrameGen usa esse valor para espaçar os quadros gerados com o intervalo exato.
    - **Multiplicador**: **Auto** (padrão, um quadro por refresh do monitor, o mais fluido)
      ou fixo em 2x, 3x ou 4x.
    - **Gerador**: **Desempenho** (mais leve), **Equilibrado** ou **Qualidade** (padrão, menos distorção).
    A janela mostra o FPS base e o de saída em tempo real, a placa de vídeo detectada
    (fabricante, driver, memória, feature level do Direct3D), o monitor (resolução e Hz)
    e quantos FPS chegam na tela.
-4. Volte ao jogo. Os atalhos globais continuam funcionando:
+4. Volte ao jogo. No canto superior esquerdo aparece o **indicador** do FrameGen: o FPS do
+   jogo e o da tela, e uma fileira de traços em que **roxo** é quadro gerado pelo FrameGen
+   e **branco** é quadro novo do jogo. Se só aparecer branco, ou o indicador não aparecer,
+   o FrameGen não está gerando quadros. Os atalhos globais continuam funcionando:
 
 | Atalho | Função |
 |---|---|
 | `Ctrl+Alt+F` | Liga/desliga |
+| `Ctrl+Alt+I` | Mostra/esconde o indicador no jogo |
 | `Ctrl+Alt+1` | Multiplicador Auto (um quadro por refresh do monitor) |
 | `Ctrl+Alt+2` / `3` / `4` | Multiplicador fixo 2x / 3x / 4x |
 | `Ctrl+Alt+G` | Troca o gerador (Desempenho / Equilibrado / Qualidade) |

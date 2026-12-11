@@ -19,6 +19,8 @@ tag, adicione a seção dela aqui no topo, no mesmo formato:
 - Na mesma simulação de antes, a imagem ficou **melhor**, não pior: o Qualidade foi de 30,5 para 32,5 dB, e o erro no HUD caiu de 0,020 para 0,001 (a imagem reduzida tem menos ruído, então a escolha erra menos)
 
 ### ✨ Adicionado
+- **Indicador no jogo**: um selo roxo no canto superior esquerdo da tela, por cima do jogo, mostra que o FrameGen está ativo, o FPS do jogo e o da tela (ex.: *72 → 160 FPS*) e o gerador em uso. Uma fileira de traços mostra os últimos refreshes do monitor: **branco** quando chegou um quadro novo do jogo, **roxo** quando o quadro foi gerado pelo FrameGen. Liga e desliga em *Avançado → Indicador no jogo* ou com `Ctrl+Alt+I`. O selo fica fora da captura, então não entra nos quadros gerados
+- **FPS do jogo com qualquer valor**: além de 30, 60 e 120, um seletor **− 72 +** aceita de 20 a 240 FPS. Clique para mudar de 1 em 1, segure para ir mais rápido ou use a roda do mouse sobre ele
 - **Medidor de GPU** na janela, ao lado de "Taxa de quadros": quanto tempo de GPU o FrameGen gasta por quadro e que fração da placa ele ocupa. Fica laranja acima de 50%. O log (`--console`) mostra o mesmo
 
 ### 🐛 Correções

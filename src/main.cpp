@@ -21,12 +21,15 @@
 #include <dxgi1_3.h>
 #include <avrt.h>
 #include <dcomp.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstdint>
 #include <string>
 #include <cstring>
+#include <cwchar>
 #include <cmath>
 #include <algorithm>
 #include <initializer_list>
@@ -106,6 +109,10 @@ static Tex  gSel;                          // vetor escolhido por pixel (meia re
 static int  gCur = 0;                      // indice do quadro atual
 
 static double gQpcFreq = 1.0;
+
+// Indicador no jogo (definidos mais abaixo; o back buffer muda de tamanho antes)
+static void OsdReleaseTarget();
+static void OsdBindTarget();
 
 // ---------------------------------------------------------------------------
 // Utilidades
@@ -226,10 +233,13 @@ static void CreateSizedResources(UINT w, UINT h, DXGI_FORMAT capFmt)
     gSel     = MakeTex(gLuma[0][0].w, gLuma[0][0].h, DXGI_FORMAT_R16G16_FLOAT, true);
 
     gRtv.Reset();
+    OsdReleaseTarget();
     CHECK(gSwap->ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0), "ResizeBuffers");
     ComPtr<ID3D11Texture2D> bb;
     CHECK(gSwap->GetBuffer(0, IID_PPV_ARGS(&bb)), "GetBuffer");
     CHECK(gDev->CreateRenderTargetView(bb.Get(), nullptr, &gRtv), "CreateRTV");
+    bb.Reset();
+    OsdBindTarget();
     gResetHistory = true;
     printf("Resolucao: %ux%u\n", w, h);
 }
@@ -307,6 +317,115 @@ static void GpuCollect()
         g.pending = false;
         if (!dj.Disjoint && dj.Frequency && b > a) gGpuSumMs += double(b - a) * 1000.0 / double(dj.Frequency);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Indicador no jogo: um selo no canto da tela, desenhado com Direct2D por cima
+// do quadro gerado. Como o overlay fica fora da captura, ele nao entra no
+// proximo quadro. A fileira de tracos mostra os ultimos refreshes: branco =
+// chegou quadro novo do jogo, roxo = quadro que so existe porque o FrameGen gerou.
+// ---------------------------------------------------------------------------
+static ComPtr<ID2D1Factory1>       gD2dFactory;
+static ComPtr<ID2D1DeviceContext>  gD2dCtx;
+static ComPtr<ID2D1Bitmap1>        gD2dTarget;
+static ComPtr<ID2D1SolidColorBrush> gOsdBrush;
+static ComPtr<IDWriteTextFormat>   gOsdTitle, gOsdText, gOsdTextR;
+static bool     gOsdOk = false;
+static float    gOsdScale = 1.0f;
+static uint32_t gOsdBits = 0;              // 1 bit por quadro exibido (1 = gerado)
+static const int kOsdTicks = 24;
+
+static void OsdInit()
+{
+    D2D1_FACTORY_OPTIONS fo = {};
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo,
+                                 reinterpret_cast<void**>(gD2dFactory.GetAddressOf())))) return;
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<ID2D1Device> dev;
+    if (FAILED(gDev.As(&dxgi)) || FAILED(gD2dFactory->CreateDevice(dxgi.Get(), &dev)) ||
+        FAILED(dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &gD2dCtx))) return;
+    ComPtr<IDWriteFactory> dw;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(dw.GetAddressOf())))) return;
+    gOsdScale = std::max(1.0f, GetDpiForWindow(gHwnd) / 96.0f);
+    const float s = gOsdScale;
+    if (FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL, 13.0f * s, L"pt-br", &gOsdTitle)) ||
+        FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL, 12.0f * s, L"pt-br", &gOsdText)) ||
+        FAILED(dw->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL, 12.0f * s, L"pt-br", &gOsdTextR))) return;
+    for (auto* f : {gOsdTitle.Get(), gOsdText.Get(), gOsdTextR.Get()})
+        f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    gOsdTextR->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    if (FAILED(gD2dCtx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), &gOsdBrush))) return;
+    gOsdOk = true;
+    if (gW) OsdBindTarget();                  // o back buffer ja existe
+}
+
+// O alvo aponta para o back buffer: solta antes de redimensionar e refaz depois
+static void OsdReleaseTarget()
+{
+    if (gD2dCtx) gD2dCtx->SetTarget(nullptr);
+    gD2dTarget.Reset();
+}
+static void OsdBindTarget()
+{
+    if (!gOsdOk) return;
+    ComPtr<IDXGISurface> surf;
+    if (FAILED(gSwap->GetBuffer(0, IID_PPV_ARGS(&surf)))) { gOsdOk = false; return; }
+    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+    if (FAILED(gD2dCtx->CreateBitmapFromDxgiSurface(surf.Get(), &bp, &gD2dTarget))) { gOsdOk = false; return; }
+    gD2dCtx->SetTarget(gD2dTarget.Get());
+}
+
+static void OsdDraw(bool generated)
+{
+    gOsdBits = (gOsdBits << 1) | (generated ? 1u : 0u);
+    if (!gOsdOk || !gD2dTarget || !gState.osd) return;
+    const float s = gOsdScale;
+    const float x = 20 * s, y = 20 * s, w = 248 * s, h = 60 * s;
+    auto col = [&](uint32_t rgb, float a) {
+        gOsdBrush->SetColor(D2D1::ColorF(((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f,
+                                         (rgb & 255) / 255.0f, a));
+        return gOsdBrush.Get();
+    };
+    const int base = (int)std::lround(gState.fpsBase.load()), out = (int)std::lround(gState.fpsOut.load());
+    const bool active = (gOsdBits & 0xFFFF) != 0;      // gerou algum quadro recentemente
+
+    gD2dCtx->BeginDraw();
+    gD2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
+    D2D1_ROUNDED_RECT card = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 14 * s, 14 * s);
+    gD2dCtx->FillRoundedRectangle(card, col(0x0B0A10, 0.84f));
+    gD2dCtx->DrawRoundedRectangle(card, col(0x8B5CF6, active ? 0.65f : 0.25f), 1.0f * s);
+
+    // Linha 1: ponto de status, nome e FPS (jogo -> tela)
+    const float cy = y + 20 * s;
+    gD2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 18 * s, cy), 8 * s, 8 * s), col(0x8B5CF6, active ? 0.25f : 0.0f));
+    gD2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 18 * s, cy), 4 * s, 4 * s), col(active ? 0xA78BFA : 0x6E6A80, 1.0f));
+    gD2dCtx->DrawTextW(L"FrameGen", 8, gOsdTitle.Get(), D2D1::RectF(x + 32 * s, cy - 10 * s, x + 130 * s, cy + 10 * s),
+                       col(0xF5F3FF, 1.0f));
+    wchar_t fps[48];
+    if (base > 0 && out > 0) swprintf(fps, 48, L"%d \u2192 %d FPS", base, out);
+    else                     swprintf(fps, 48, L"aguardando o jogo");
+    gD2dCtx->DrawTextW(fps, (UINT32)wcslen(fps), gOsdTextR.Get(),
+                       D2D1::RectF(x + 110 * s, cy - 10 * s, x + w - 14 * s, cy + 10 * s), col(0xC4B5FD, 1.0f));
+
+    // Linha 2: ultimos quadros exibidos (roxo = gerado, branco = real) e o gerador
+    const float ty = y + 36 * s, th = 12 * s, tw = 4 * s, gap = 2.5f * s;
+    for (int i = 0; i < kOsdTicks; i++) {
+        const bool g = (gOsdBits >> (kOsdTicks - 1 - i)) & 1u;
+        const float tx = x + 14 * s + i * (tw + gap);
+        gD2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tx, ty, tx + tw, ty + th), 1.5f * s, 1.5f * s),
+                                      g ? col(0x8B5CF6, 1.0f) : col(0xF5F3FF, 0.85f));
+    }
+    const int gen = gState.generator.load();
+    const wchar_t* gname = gen == GEN_FAST ? L"Desempenho" : gen == GEN_BALANCED ? L"Equilibrado" : L"Qualidade";
+    gD2dCtx->DrawTextW(gname, (UINT32)wcslen(gname), gOsdText.Get(),
+                       D2D1::RectF(x + w - 92 * s, ty - 4 * s, x + w - 14 * s, ty + th + 4 * s), col(0x8E8A9E, 1.0f));
+    if (gD2dCtx->EndDraw() == D2DERR_RECREATE_TARGET) { OsdReleaseTarget(); OsdBindTarget(); }
 }
 
 // Constroi a piramide de luminancia do quadro atual
@@ -391,7 +510,8 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
 // ---------------------------------------------------------------------------
 // Os mesmos ids servem para os atalhos e para os cliques da janela (ui.h)
 enum { HK_TOGGLE = CMD_TOGGLE, HK_X2 = CMD_X2, HK_X3 = CMD_X3, HK_X4 = CMD_X4,
-       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT, HK_GEN_NEXT = CMD_GEN_NEXT, HK_XAUTO = CMD_XAUTO };
+       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT, HK_GEN_NEXT = CMD_GEN_NEXT, HK_XAUTO = CMD_XAUTO,
+       HK_OSD = CMD_OSD };
 
 static const char* GeneratorName(int g)
 {
@@ -448,6 +568,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case CMD_FPS30:        SetBaseFps(30); break;
         case CMD_FPS60:        SetBaseFps(60); break;
         case CMD_FPS120:       SetBaseFps(120); break;
+        case CMD_FPS_CUSTOM:   SetBaseFps(gState.baseFps); break;   // a janela ja gravou o valor
+        case HK_OSD: gState.osd = !gState.osd; printf("Indicador no jogo: %s\n", gState.osd ? "sim" : "nao"); break;
         }
         UiRefresh();
         return 0;
@@ -486,6 +608,7 @@ static void CreateOverlay(const RECT& r)
     RegisterHotKey(gHwnd, HK_DEBUG, mod, 'V');
     RegisterHotKey(gHwnd, HK_QUIT, mod, 'Q');
     RegisterHotKey(gHwnd, HK_GEN_NEXT, mod, 'G');
+    RegisterHotKey(gHwnd, HK_OSD, mod, 'I');
 }
 
 // ---------------------------------------------------------------------------
@@ -675,11 +798,12 @@ int main(int argc, char** argv)
 
     printf("=== FrameGen ===\n"
            "Ctrl+Alt+F liga/desliga | Ctrl+Alt+1 Auto, 2/3/4 multiplicador | "
-           "Ctrl+Alt+V ver fluxo | Ctrl+Alt+G gerador | Ctrl+Alt+Q sair\n"
+           "Ctrl+Alt+V ver fluxo | Ctrl+Alt+G gerador | Ctrl+Alt+I indicador | Ctrl+Alt+Q sair\n"
            "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
 
     InitD3D();
     GpuTimerInit();
+    OsdInit();
     UiStart(gHwnd);
     while (gRunning && !StartDuplication()) Sleep(500);
 
@@ -698,6 +822,7 @@ int main(int argc, char** argv)
     bool   haveMotion = false;            // ja temos dois quadros e o fluxo entre eles
     bool   shownFinal = false;            // ja mostramos o quadro real (t = 1)
     bool   haveFrame = false;
+    bool   freshReal = false;             // chegou quadro novo do jogo desde o ultimo exibido
     double statT0 = NowSec(); int statReal = 0, statOut = 0;
 
     while (gRunning) {
@@ -764,6 +889,7 @@ int main(int argc, char** argv)
                     lag = std::clamp(lag + 0.15 * err, refresh, 0.2);
                 }
                 GpuEnd();
+                freshReal = true;
                 haveFrame = true;
                 shownFinal = false;
             }
@@ -798,6 +924,8 @@ int main(int argc, char** argv)
         } else {
             DrawFrame(gCur ^ 1, gCur, t, 0);
         }
+        OsdDraw(!freshReal);                     // traco branco quando o refresh traz quadro novo do jogo
+        freshReal = false;
         GpuEnd();
         gSwap->Present(0, 0); statOut++;
 
