@@ -1,0 +1,543 @@
+// =============================================================================
+//  FrameGen - gerador de quadros por captura de tela (estilo Lossless Scaling)
+//  Direct3D 11 + DXGI Desktop Duplication + DirectComposition
+//
+//  Como funciona:
+//    - Captura o monitor principal (o jogo deve estar em "tela cheia sem bordas").
+//    - Para cada quadro real novo, calcula o movimento entre ele e o anterior.
+//    - Mostra (N-1) quadros gerados + o quadro real numa janela transparente a
+//      cliques por cima do jogo. A propria janela e excluida da captura.
+//
+//  Atalhos:
+//    Ctrl+Alt+F  liga/desliga          Ctrl+Alt+2/3/4  multiplicador 2x/3x/4x
+//    Ctrl+Alt+V  ver vetores de fluxo  Ctrl+Alt+Q      sair
+// =============================================================================
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <cstdint>
+#include <string>
+#include <algorithm>
+#include <initializer_list>
+#include <utility>
+
+using Microsoft::WRL::ComPtr;
+
+// ---------------------------------------------------------------------------
+// Configuracao
+// ---------------------------------------------------------------------------
+static const int    kLevels        = 4;     // piramide: 1/2, 1/4, 1/8, 1/16
+static const int    kRadiusCoarse  = 4;     // raio de busca no nivel mais grosso
+static const int    kRadiusFine    = 2;     // raio de refinamento nos demais
+static const float  kLambda        = 0.01f; // suavidade do campo de movimento
+
+// ---------------------------------------------------------------------------
+// Estado global
+// ---------------------------------------------------------------------------
+struct Params {                    // deve bater com o cbuffer do HLSL (64 bytes)
+    uint32_t srcSize[2];
+    uint32_t dstSize[2];
+    int32_t  radius;
+    float    lambda;
+    float    t;
+    uint32_t mode;
+    float    flowUVScale[2];
+    float    invOut[2];
+    float    flowScale;
+    uint32_t hasCoarse;
+    uint32_t coarseSize[2];
+};
+static_assert(sizeof(Params) == 64, "Params precisa ter 64 bytes");
+
+struct Tex {
+    ComPtr<ID3D11Texture2D>           tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    UINT w = 0, h = 0;
+};
+
+static HWND  gHwnd       = nullptr;
+static bool  gRunning    = true;
+static bool  gEnabled    = false;
+static bool  gDebugFlow  = false;
+static int   gMultiplier = 2;
+static bool  gResetHistory = true;
+
+static ComPtr<ID3D11Device>           gDev;
+static ComPtr<ID3D11DeviceContext>    gCtx;
+static ComPtr<IDXGIOutput1>           gOutput;
+static ComPtr<IDXGIOutputDuplication> gDupl;
+static ComPtr<IDXGISwapChain1>        gSwap;
+static ComPtr<ID3D11RenderTargetView> gRtv;
+static ComPtr<IDCompositionDevice>    gDcomp;
+static ComPtr<IDCompositionTarget>    gDcompTarget;
+static ComPtr<IDCompositionVisual>    gDcompVisual;
+
+static ComPtr<ID3D11ComputeShader> gCsLuma, gCsDown, gCsMotion, gCsMedian;
+static ComPtr<ID3D11VertexShader>  gVsFull;
+static ComPtr<ID3D11PixelShader>   gPsInterp;
+static ComPtr<ID3D11Buffer>        gCb;
+static ComPtr<ID3D11SamplerState>  gSampler;
+
+static UINT gW = 0, gH = 0;                // resolucao da tela
+static Tex  gCap[2];                       // quadros reais (anterior/atual)
+static Tex  gLuma[2][kLevels];             // piramides de luminancia
+static Tex  gFlow[kLevels];                // fluxo por nivel (em blocos 8x8)
+static Tex  gFlowMed;                      // fluxo final filtrado
+static int  gCur = 0;                      // indice do quadro atual
+
+static double gQpcFreq = 1.0;
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+static void Fail(const char* what, HRESULT hr)
+{
+    fprintf(stderr, "[ERRO] %s (hr=0x%08lX)\n", what, (unsigned long)hr);
+    MessageBoxA(nullptr, what, "FrameGen - erro", MB_ICONERROR);
+    ExitProcess(1);
+}
+#define CHECK(x, msg) do { HRESULT _hr = (x); if (FAILED(_hr)) Fail(msg, _hr); } while (0)
+
+static double NowSec()
+{
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    return double(t.QuadPart) / gQpcFreq;
+}
+
+static HANDLE gTimer = nullptr;
+static void WaitUntil(double target)
+{
+    double rem = target - NowSec();
+    if (rem > 0.002) {                       // dorme ate ~1 ms antes
+        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((rem - 0.001) * 1e7);
+        SetWaitableTimer(gTimer, &due, 0, nullptr, nullptr, FALSE);
+        WaitForSingleObject(gTimer, INFINITE);
+    }
+    while (NowSec() < target) YieldProcessor(); // espera fina
+}
+
+static UINT DivUp(UINT a, UINT b) { return (a + b - 1) / b; }
+
+static Tex MakeTex(UINT w, UINT h, DXGI_FORMAT fmt, bool uav)
+{
+    Tex t; t.w = w; t.h = h;
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
+    d.Format = fmt; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
+    CHECK(gDev->CreateTexture2D(&d, nullptr, &t.tex), "CreateTexture2D");
+    CHECK(gDev->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv), "CreateSRV");
+    if (uav) CHECK(gDev->CreateUnorderedAccessView(t.tex.Get(), nullptr, &t.uav), "CreateUAV");
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+static std::wstring ExeDir()
+{
+    wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring s(path);
+    return s.substr(0, s.find_last_of(L"\\/") + 1);
+}
+
+static ComPtr<ID3DBlob> Compile(const char* entry, const char* target)
+{
+    std::wstring file = ExeDir() + L"shaders\\framegen.hlsl";
+    ComPtr<ID3DBlob> code, err;
+    HRESULT hr = D3DCompileFromFile(file.c_str(), nullptr, nullptr, entry, target,
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+    if (FAILED(hr)) {
+        if (err) fprintf(stderr, "%s\n", (const char*)err->GetBufferPointer());
+        Fail("Falha ao compilar shaders/framegen.hlsl (veja o console)", hr);
+    }
+    return code;
+}
+
+static void CreateShaders()
+{
+    auto cs = [](const char* e, ComPtr<ID3D11ComputeShader>& out) {
+        auto b = Compile(e, "cs_5_0");
+        CHECK(gDev->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &out), e);
+    };
+    cs("CS_Luma", gCsLuma);
+    cs("CS_Down", gCsDown);
+    cs("CS_Motion", gCsMotion);
+    cs("CS_Median", gCsMedian);
+
+    auto vs = Compile("VS_Full", "vs_5_0");
+    CHECK(gDev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &gVsFull), "VS");
+    auto ps = Compile("PS_Interp", "ps_5_0");
+    CHECK(gDev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &gPsInterp), "PS");
+
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(Params); bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    CHECK(gDev->CreateBuffer(&bd, nullptr, &gCb), "CreateBuffer CB");
+
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    CHECK(gDev->CreateSamplerState(&sd, &gSampler), "CreateSampler");
+}
+
+// ---------------------------------------------------------------------------
+// Recursos dependentes da resolucao
+// ---------------------------------------------------------------------------
+static void CreateSizedResources(UINT w, UINT h, DXGI_FORMAT capFmt)
+{
+    gW = w; gH = h;
+    for (int i = 0; i < 2; i++) gCap[i] = MakeTex(w, h, capFmt, false);
+
+    UINT lw = DivUp(w, 2), lh = DivUp(h, 2);
+    for (int l = 0; l < kLevels; l++) {
+        for (int i = 0; i < 2; i++) gLuma[i][l] = MakeTex(lw, lh, DXGI_FORMAT_R16_FLOAT, true);
+        gFlow[l] = MakeTex(DivUp(lw, 8), DivUp(lh, 8), DXGI_FORMAT_R16G16_FLOAT, true);
+        lw = DivUp(lw, 2); lh = DivUp(lh, 2);
+    }
+    gFlowMed = MakeTex(gFlow[0].w, gFlow[0].h, DXGI_FORMAT_R16G16_FLOAT, true);
+
+    gRtv.Reset();
+    CHECK(gSwap->ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0), "ResizeBuffers");
+    ComPtr<ID3D11Texture2D> bb;
+    CHECK(gSwap->GetBuffer(0, IID_PPV_ARGS(&bb)), "GetBuffer");
+    CHECK(gDev->CreateRenderTargetView(bb.Get(), nullptr, &gRtv), "CreateRTV");
+    gResetHistory = true;
+    printf("Resolucao: %ux%u\n", w, h);
+}
+
+// ---------------------------------------------------------------------------
+// Passes de GPU
+// ---------------------------------------------------------------------------
+static void SetParams(const Params& p) { gCtx->UpdateSubresource(gCb.Get(), 0, nullptr, &p, 0, 0); }
+
+static void UnbindCompute()
+{
+    ID3D11ShaderResourceView*  nullSrv[8] = {};
+    ID3D11UnorderedAccessView* nullUav[2] = {};
+    gCtx->CSSetShaderResources(0, 8, nullSrv);
+    gCtx->CSSetUnorderedAccessViews(0, 2, nullUav, nullptr);
+}
+
+static void Dispatch(ID3D11ComputeShader* cs, const Params& p,
+                     std::initializer_list<std::pair<UINT, ID3D11ShaderResourceView*>> srvs,
+                     UINT uavSlot, ID3D11UnorderedAccessView* uav)
+{
+    SetParams(p);
+    gCtx->CSSetShader(cs, nullptr, 0);
+    gCtx->CSSetConstantBuffers(0, 1, gCb.GetAddressOf());
+    for (auto& s : srvs) gCtx->CSSetShaderResources(s.first, 1, &s.second);
+    gCtx->CSSetUnorderedAccessViews(uavSlot, 1, &uav, nullptr);
+    gCtx->Dispatch(DivUp(p.dstSize[0], 8), DivUp(p.dstSize[1], 8), 1);
+    UnbindCompute();
+}
+
+// Constroi a piramide de luminancia do quadro atual
+static void BuildPyramid(int idx)
+{
+    Params p = {};
+    p.srcSize[0] = gW; p.srcSize[1] = gH;
+    p.dstSize[0] = gLuma[idx][0].w; p.dstSize[1] = gLuma[idx][0].h;
+    Dispatch(gCsLuma.Get(), p, {{0, gCap[idx].srv.Get()}}, 0, gLuma[idx][0].uav.Get());
+    for (int l = 1; l < kLevels; l++) {
+        p.srcSize[0] = gLuma[idx][l - 1].w; p.srcSize[1] = gLuma[idx][l - 1].h;
+        p.dstSize[0] = gLuma[idx][l].w;     p.dstSize[1] = gLuma[idx][l].h;
+        Dispatch(gCsDown.Get(), p, {{1, gLuma[idx][l - 1].srv.Get()}}, 0, gLuma[idx][l].uav.Get());
+    }
+}
+
+// Estima o movimento anterior -> atual
+static void EstimateMotion(int prev, int cur)
+{
+    for (int l = kLevels - 1; l >= 0; l--) {
+        Params p = {};
+        p.srcSize[0] = gLuma[cur][l].w; p.srcSize[1] = gLuma[cur][l].h;
+        p.dstSize[0] = gFlow[l].w;      p.dstSize[1] = gFlow[l].h;
+        p.radius = (l == kLevels - 1) ? kRadiusCoarse : kRadiusFine;
+        p.lambda = kLambda;
+        p.hasCoarse = (l < kLevels - 1) ? 1 : 0;
+        ID3D11ShaderResourceView* coarse = nullptr;
+        if (p.hasCoarse) {
+            p.coarseSize[0] = gFlow[l + 1].w; p.coarseSize[1] = gFlow[l + 1].h;
+            coarse = gFlow[l + 1].srv.Get();
+        }
+        Dispatch(gCsMotion.Get(), p,
+                 {{2, gLuma[prev][l].srv.Get()}, {3, gLuma[cur][l].srv.Get()}, {4, coarse}},
+                 1, gFlow[l].uav.Get());
+    }
+    Params p = {};
+    p.dstSize[0] = gFlowMed.w; p.dstSize[1] = gFlowMed.h;
+    Dispatch(gCsMedian.Get(), p, {{5, gFlow[0].srv.Get()}}, 1, gFlowMed.uav.Get());
+}
+
+// Desenha um quadro na tela: interpolado (mode 0), debug (1) ou real (2)
+static void DrawFrame(int prev, int cur, float t, uint32_t mode)
+{
+    Params p = {};
+    p.t = t; p.mode = gDebugFlow ? 1u : mode;
+    p.flowUVScale[0] = 1.0f / (16.0f * gFlowMed.w);
+    p.flowUVScale[1] = 1.0f / (16.0f * gFlowMed.h);
+    p.invOut[0] = 1.0f / gW; p.invOut[1] = 1.0f / gH;
+    p.flowScale = 2.0f;                       // nivel 0 tem metade da resolucao
+    SetParams(p);
+
+    D3D11_VIEWPORT vp = {0, 0, (float)gW, (float)gH, 0, 1};
+    gCtx->RSSetViewports(1, &vp);
+    gCtx->OMSetRenderTargets(1, gRtv.GetAddressOf(), nullptr);
+    gCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    gCtx->IASetInputLayout(nullptr);
+    gCtx->VSSetShader(gVsFull.Get(), nullptr, 0);
+    gCtx->PSSetShader(gPsInterp.Get(), nullptr, 0);
+    gCtx->PSSetConstantBuffers(0, 1, gCb.GetAddressOf());
+    gCtx->PSSetSamplers(0, 1, gSampler.GetAddressOf());
+    ID3D11ShaderResourceView* srvs[3] = {gFlowMed.srv.Get(), gCap[prev].srv.Get(), gCap[cur].srv.Get()};
+    gCtx->PSSetShaderResources(5, 3, srvs);
+    gCtx->Draw(3, 0);
+    ID3D11ShaderResourceView* nullSrv[3] = {};
+    gCtx->PSSetShaderResources(5, 3, nullSrv);
+}
+
+// ---------------------------------------------------------------------------
+// Janela overlay (transparente a cliques, fora da captura)
+// ---------------------------------------------------------------------------
+enum { HK_TOGGLE = 1, HK_X2, HK_X3, HK_X4, HK_DEBUG, HK_QUIT };
+
+static void SetEnabled(bool on)
+{
+    gEnabled = on;
+    gResetHistory = true;
+    ShowWindow(gHwnd, on ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (on) SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    printf("FrameGen %s (%dx)\n", on ? "LIGADO" : "desligado", gMultiplier);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_HOTKEY:
+        switch ((int)w) {
+        case HK_TOGGLE: SetEnabled(!gEnabled); break;
+        case HK_X2: gMultiplier = 2; printf("Multiplicador: 2x\n"); break;
+        case HK_X3: gMultiplier = 3; printf("Multiplicador: 3x\n"); break;
+        case HK_X4: gMultiplier = 4; printf("Multiplicador: 4x\n"); break;
+        case HK_DEBUG: gDebugFlow = !gDebugFlow; printf("Visualizar fluxo: %s\n", gDebugFlow ? "sim" : "nao"); break;
+        case HK_QUIT: gRunning = false; break;
+        }
+        return 0;
+    case WM_DESTROY: gRunning = false; PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void CreateOverlay(const RECT& r)
+{
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"FrameGenOverlay";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+
+    DWORD ex = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
+               WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+    gHwnd = CreateWindowExW(ex, wc.lpszClassName, L"FrameGen", WS_POPUP,
+                            r.left, r.top, r.right - r.left, r.bottom - r.top,
+                            nullptr, nullptr, wc.hInstance, nullptr);
+    if (!gHwnd) Fail("CreateWindowEx", HRESULT_FROM_WIN32(GetLastError()));
+    SetLayeredWindowAttributes(gHwnd, 0, 255, LWA_ALPHA);
+    // Exclui o overlay da captura, senao capturariamos nossos proprios quadros
+    if (!SetWindowDisplayAffinity(gHwnd, WDA_EXCLUDEFROMCAPTURE))
+        Fail("SetWindowDisplayAffinity (precisa do Windows 10 2004 ou mais novo)",
+             HRESULT_FROM_WIN32(GetLastError()));
+
+    const UINT mod = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    RegisterHotKey(gHwnd, HK_TOGGLE, mod, 'F');
+    RegisterHotKey(gHwnd, HK_X2, mod, '2');
+    RegisterHotKey(gHwnd, HK_X3, mod, '3');
+    RegisterHotKey(gHwnd, HK_X4, mod, '4');
+    RegisterHotKey(gHwnd, HK_DEBUG, mod, 'V');
+    RegisterHotKey(gHwnd, HK_QUIT, mod, 'Q');
+}
+
+// ---------------------------------------------------------------------------
+// Inicializacao D3D / captura / composicao
+// ---------------------------------------------------------------------------
+static void InitD3D()
+{
+    ComPtr<IDXGIFactory2> factory;
+    CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+
+    // Procura o adaptador que tem o monitor principal conectado
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput>   output;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
+            DXGI_OUTPUT_DESC od; output->GetDesc(&od);
+            MONITORINFO mi = {sizeof(mi)}; GetMonitorInfoW(od.Monitor, &mi);
+            if (mi.dwFlags & MONITORINFOF_PRIMARY) goto found;
+            output.Reset();
+        }
+        adapter.Reset();
+    }
+    Fail("Monitor principal nao encontrado", E_FAIL);
+found:
+    {
+        DXGI_ADAPTER_DESC1 ad; adapter->GetDesc1(&ad);
+        wprintf(L"GPU: %ls\n", ad.Description);
+    }
+    CHECK(output.As(&gOutput), "IDXGIOutput1");
+
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION,
+                            &gDev, nullptr, &gCtx), "D3D11CreateDevice");
+
+    ComPtr<IDXGIDevice1> dxgiDev;
+    CHECK(gDev.As(&dxgiDev), "IDXGIDevice1");
+    dxgiDev->SetMaximumFrameLatency(1);       // menos latencia
+
+    DXGI_OUTPUT_DESC od; gOutput->GetDesc(&od);
+    CreateOverlay(od.DesktopCoordinates);
+    UINT w = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+    UINT h = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+
+    // Swapchain de composicao (permite janela transparente a cliques)
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE; sd.Scaling = DXGI_SCALING_STRETCH;
+    CHECK(factory->CreateSwapChainForComposition(gDev.Get(), &sd, nullptr, &gSwap),
+          "CreateSwapChainForComposition");
+
+    CHECK(DCompositionCreateDevice(dxgiDev.Get(), IID_PPV_ARGS(&gDcomp)), "DCompositionCreateDevice");
+    CHECK(gDcomp->CreateTargetForHwnd(gHwnd, TRUE, &gDcompTarget), "CreateTargetForHwnd");
+    CHECK(gDcomp->CreateVisual(&gDcompVisual), "CreateVisual");
+    CHECK(gDcompVisual->SetContent(gSwap.Get()), "SetContent");
+    CHECK(gDcompTarget->SetRoot(gDcompVisual.Get()), "SetRoot");
+    CHECK(gDcomp->Commit(), "Commit");
+
+    CreateShaders();
+}
+
+static bool StartDuplication()
+{
+    gDupl.Reset();
+    HRESULT hr = gOutput->DuplicateOutput(gDev.Get(), &gDupl);
+    if (FAILED(hr)) {
+        fprintf(stderr, "DuplicateOutput falhou (0x%08lX), tentando de novo...\n", (unsigned long)hr);
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Loop principal
+// ---------------------------------------------------------------------------
+int main()
+{
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); gQpcFreq = double(f.QuadPart);
+    gTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!gTimer) gTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    printf("=== FrameGen ===\n"
+           "Ctrl+Alt+F liga/desliga | Ctrl+Alt+2/3/4 multiplicador | "
+           "Ctrl+Alt+V ver fluxo | Ctrl+Alt+Q sair\n"
+           "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
+
+    InitD3D();
+    while (!StartDuplication()) Sleep(500);
+
+    double lastRealTime = 0, dtAvg = 1.0 / 60.0;
+    double statT0 = NowSec(); int statReal = 0, statOut = 0;
+
+    while (gRunning) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        if (!gEnabled) { Sleep(10); continue; }
+
+        // 1) Espera um quadro novo do monitor
+        DXGI_OUTDUPL_FRAME_INFO fi;
+        ComPtr<IDXGIResource> res;
+        HRESULT hr = gDupl->AcquireNextFrame(50, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
+        if (hr == DXGI_ERROR_ACCESS_LOST) {    // troca de resolucao, UAC, etc.
+            while (gRunning && !StartDuplication()) Sleep(200);
+            gResetHistory = true;
+            continue;
+        }
+        if (FAILED(hr)) Fail("AcquireNextFrame", hr);
+
+        // So o mouse mexeu, ou nada mudou na imagem: ignora
+        if (fi.LastPresentTime.QuadPart == 0 || fi.TotalMetadataBufferSize == 0) {
+            gDupl->ReleaseFrame();
+            continue;
+        }
+
+        ComPtr<ID3D11Texture2D> frame;
+        res.As(&frame);
+        D3D11_TEXTURE2D_DESC fd; frame->GetDesc(&fd);
+        if (fd.Width != gW || fd.Height != gH) CreateSizedResources(fd.Width, fd.Height, fd.Format);
+
+        // 2) Copia para o nosso buffer e libera o quadro da captura
+        int prev = gCur; gCur ^= 1; int cur = gCur;
+        gCtx->CopyResource(gCap[cur].tex.Get(), frame.Get());
+        gDupl->ReleaseFrame();
+        frame.Reset(); res.Reset();
+
+        // 3) Intervalo medio entre quadros reais (para espacar os gerados)
+        double tReal = double(fi.LastPresentTime.QuadPart) / gQpcFreq;
+        if (lastRealTime > 0) {
+            double d = std::clamp(tReal - lastRealTime, 1.0 / 360.0, 0.1);
+            dtAvg = dtAvg * 0.8 + d * 0.2;
+        }
+        lastRealTime = tReal;
+        statReal++;
+
+        BuildPyramid(cur);
+        if (gResetHistory) {                   // sem quadro anterior valido ainda
+            gResetHistory = false;
+            DrawFrame(cur, cur, 1.0f, 2);
+            gSwap->Present(0, 0); statOut++;
+            continue;
+        }
+        EstimateMotion(prev, cur);
+
+        // 4) Mostra N-1 quadros gerados e depois o real, espacados no tempo
+        const int n = gMultiplier;
+        const double start = NowSec();
+        for (int k = 1; k < n; k++) {
+            DrawFrame(prev, cur, float(k) / n, 0);
+            WaitUntil(start + (k - 1) * dtAvg / n);
+            gSwap->Present(0, 0); statOut++;
+        }
+        DrawFrame(prev, cur, 1.0f, 2);
+        WaitUntil(start + (n - 1) * dtAvg / n);
+        gSwap->Present(0, 0); statOut++;
+
+        // Garante que o overlay continua por cima e mostra estatisticas
+        double now = NowSec();
+        if (now - statT0 >= 1.0) {
+            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (%dx)   ",
+                   statReal / (now - statT0), statOut / (now - statT0), n);
+            fflush(stdout);
+            statReal = statOut = 0; statT0 = now;
+            SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    return 0;
+}
