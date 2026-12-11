@@ -7,7 +7,8 @@
 //    3. CS_Motion    : estimativa de movimento por blocos 8x8, do nivel mais
 //                      grosso para o mais fino (hierarquica)
 //    4. CS_Median    : filtro de mediana vetorial 3x3 no fluxo final
-//    5. PS_Interp    : gera o quadro intermediario no tempo t (0..1)
+//    5. PS_Interp    : gera o quadro intermediario no tempo t (0..1),
+//                      escolhendo por pixel o melhor vetor entre 8 candidatos
 // =============================================================================
 
 cbuffer Params : register(b0)
@@ -105,17 +106,31 @@ void CS_Motion(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= gDstSize)) return;
     int2 origin = int2(id.xy) * BLOCK;
 
-    // Predicao vinda do nivel mais grosso (vetor x2 porque a resolucao dobra)
+    // Pontos de partida candidatos: o vetor do bloco "pai" no nivel grosso e
+    // dos 4 vizinhos dele (x2 porque a resolucao dobra). Testar os vizinhos
+    // evita que a borda de um objeto herde o movimento do fundo.
     float2 pred = 0;
+    int2   center = int2(0, 0);
+    float  best = 1e30;
     if (gHasCoarse != 0)
     {
-        uint2 c = min(id.xy / 2, gCoarseSize - 1);
-        pred = gCoarseFlow.Load(int3(c, 0)) * 2.0;
+        int2 c  = int2(min(id.xy / 2, gCoarseSize - 1));
+        int2 cm = int2(gCoarseSize) - 1;
+        static const int2 kOff[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll] for (int k = 0; k < 5; k++)
+        {
+            float2 pk = gCoarseFlow.Load(int3(clamp(c + kOff[k], int2(0, 0), cm), 0)) * 2.0;
+            int2   ck = int2(round(pk));
+            float  ek = Cost(origin, ck, pk);
+            if (ek < best) { best = ek; center = ck; pred = pk; }
+        }
+    }
+    else
+    {
+        best = Cost(origin, center, pred);
     }
 
-    // Escolhe o melhor ponto de partida: predicao ou vetor zero
-    int2 center = int2(round(pred));
-    float best = Cost(origin, center, pred);
+    // O vetor zero tambem e candidato (HUD, textos e cenario parado)
     float zc = Cost(origin, int2(0, 0), pred);
     if (zc < best) { best = zc; center = int2(0, 0); }
 
@@ -192,24 +207,97 @@ float3 FlowColor(float2 mv)
     return lerp(float3(1, 1, 1), hue, mag);
 }
 
+float Luma(Texture2D<float4> tex, float2 uv)
+{
+    return dot(tex.SampleLevel(gLinear, uv, 0).rgb, kLuma);
+}
+
+// Vetor (em px de tela) do bloco b da textura de fluxo
+float2 FlowAt(int2 b, int2 dims)
+{
+    return gFlowIn.Load(int3(clamp(b, int2(0, 0), dims - 1), 0)) * gFlowScale;
+}
+
+// Erro de um vetor candidato no ponto uv do quadro gerado: compara o anterior
+// (recuado t*mv) com o atual (avancado (1-t)*mv) em 5 pontos ao redor.
+// Vetor certo -> as duas imagens concordam -> erro baixo.
+float MatchCost(float2 uv, float2 mvPx, float t)
+{
+    float2 mvUV = mvPx * gInvOut;
+    float2 ua = uv - t * mvUV;
+    float2 ub = uv + (1 - t) * mvUV;
+    float2 o  = 2.0 * gInvOut;
+    float c = 2.0 * abs(Luma(gPrevColor, ua) - Luma(gCurColor, ub));
+    c += abs(Luma(gPrevColor, ua + float2( o.x,  o.y)) - Luma(gCurColor, ub + float2( o.x,  o.y)));
+    c += abs(Luma(gPrevColor, ua + float2(-o.x,  o.y)) - Luma(gCurColor, ub + float2(-o.x,  o.y)));
+    c += abs(Luma(gPrevColor, ua + float2( o.x, -o.y)) - Luma(gCurColor, ub + float2( o.x, -o.y)));
+    c += abs(Luma(gPrevColor, ua + float2(-o.x, -o.y)) - Luma(gCurColor, ub + float2(-o.x, -o.y)));
+    // Amostras fora da tela nao valem: penaliza
+    bool outA = any(ua < 0.0) || any(ua > 1.0);
+    bool outB = any(ub < 0.0) || any(ub > 1.0);
+    return c / 6.0 + (outA || outB ? 0.05 : 0.0);
+}
+
 float4 PS_Interp(VSOut i) : SV_Target
 {
-    float2 mvPx = gFlowIn.SampleLevel(gLinear, i.pos.xy * gFlowUVScale, 0) * gFlowScale;
+    uint fw, fh; gFlowIn.GetDimensions(fw, fh);
+    int2 dims = int2(fw, fh);
+    float2 mvSmooth = gFlowIn.SampleLevel(gLinear, i.pos.xy * gFlowUVScale, 0) * gFlowScale;
 
-    if (gMode == 1) return float4(FlowColor(mvPx), 1);
+    if (gMode == 1) return float4(FlowColor(mvSmooth), 1);
     if (gMode == 2) return float4(gCurColor.SampleLevel(gLinear, i.uv, 0).rgb, 1);
 
-    float2 mvUV = mvPx * gInvOut;
-    float  t    = gT;
+    float t = gT;
 
-    // O conteudo no ponto p do quadro gerado veio de p - t*mv no anterior
-    // e vai para p + (1-t)*mv no atual.
-    float3 a = gPrevColor.SampleLevel(gLinear, i.uv - t * mvUV, 0).rgb;
-    float3 b = gCurColor .SampleLevel(gLinear, i.uv + (1 - t) * mvUV, 0).rgb;
+    // O campo de fluxo e por blocos e esta na grade do quadro ATUAL. Misturar
+    // vetores de blocos vizinhos (interpolacao bilinear) na borda entre um
+    // objeto e o fundo cria um vetor que nao pertence a nenhum dos dois, e e
+    // isso que "entorta" a imagem. Em vez disso, testamos varios candidatos
+    // por pixel e ficamos com o que faz o quadro anterior e o atual concordarem.
+    float2 bf = i.pos.xy * gFlowUVScale * float2(dims) - 0.5;   // posicao em blocos
+    int2   b0 = int2(floor(bf));
 
-    // Se as duas amostras discordam (oclusao / vetor errado), usa o quadro
-    // real mais proximo no tempo em vez de misturar fantasmas.
-    float agree = saturate(1.0 - dot(abs(a - b), kLuma) * 5.0);
-    float w = lerp(t < 0.5 ? 0.0 : 1.0, t, agree);
+    float2 cand[8];
+    cand[0] = mvSmooth;                                          // suave (bom no meio dos objetos)
+    cand[1] = FlowAt(b0,               dims);                    // 4 blocos mais proximos
+    cand[2] = FlowAt(b0 + int2(1, 0),  dims);
+    cand[3] = FlowAt(b0 + int2(0, 1),  dims);
+    cand[4] = FlowAt(b0 + int2(1, 1),  dims);
+    cand[5] = float2(0, 0);                                      // parado (HUD, texto)
+    // O que esta neste ponto no tempo t estara em p + (1-t)*mv no quadro atual:
+    // o vetor daquele bloco e candidato forte para objetos rapidos.
+    float2 pProj = bf + 0.5 + (1 - t) * mvSmooth / (gFlowScale * BLOCK);
+    cand[6] = FlowAt(int2(floor(pProj)), dims);
+    float2 pBack = bf + 0.5 - t * mvSmooth / (gFlowScale * BLOCK);
+    cand[7] = FlowAt(int2(floor(pBack)), dims);
+
+    // Pequena preferencia pelo vetor suave e pelo zero, para nao trocar de
+    // vetor a toa em areas lisas (onde todos os candidatos empatam).
+    static const float kBias[8] = { 0.80, 1.0, 1.0, 1.0, 1.0, 0.90, 1.0, 1.0 };
+    float2 mv = cand[0];
+    float  bestCost = 1e30;
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        float c = (MatchCost(i.uv, cand[k], t) + 0.004) * kBias[k];
+        if (c < bestCost) { bestCost = c; mv = cand[k]; }
+    }
+
+    float2 mvUV = mv * gInvOut;
+    float2 ua = i.uv - t * mvUV;
+    float2 ub = i.uv + (1 - t) * mvUV;
+    float3 a = gPrevColor.SampleLevel(gLinear, ua, 0).rgb;
+    float3 b = gCurColor .SampleLevel(gLinear, ub, 0).rgb;
+
+    // Mistura normal ponderada pelo tempo. Se nem o melhor vetor faz as duas
+    // imagens concordarem (area que apareceu/sumiu), usa so o quadro real mais
+    // proximo no tempo, em vez de misturar dois "fantasmas".
+    float w = t;
+    float agree = saturate(1.0 - (dot(abs(a - b), kLuma) - 0.03) * 6.0);
+    w = lerp(t < 0.5 ? 0.0 : 1.0, w, agree);
+
+    // Se um dos lados saiu da tela, usa o outro
+    if (any(ua < 0.0) || any(ua > 1.0)) w = 1.0;
+    if (any(ub < 0.0) || any(ub > 1.0)) w = 0.0;
+
     return float4(lerp(a, b, w), 1);
 }

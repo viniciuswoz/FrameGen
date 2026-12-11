@@ -10,6 +10,19 @@ tag, adicione a seção dela aqui no topo, no mesmo formato:
 - **🐛 Correções:** bugs corrigidos (se houver)
 - Link "Mudanças desde a vA.B.C" comparando com a versão anterior
 
+## v0.2.2 — Imagem sem distorção
+
+### 🐛 Correções
+- **Objetos entortando nos quadros gerados**: o vetor de movimento era misturado entre blocos vizinhos, e na borda de um objeto com o fundo isso criava um movimento que não pertencia a nenhum dos dois. Agora cada pixel testa 8 vetores candidatos e usa o que faz o quadro anterior e o atual baterem
+- **HUD e textos tremendo**: o vetor "parado" agora é sempre um dos candidatos, então elementos fixos da tela ficam no lugar
+
+### ⚡ Qualidade
+- A busca de movimento testa também os vetores dos blocos vizinhos no nível mais grosso, o que melhora as bordas de objetos rápidos
+- Campo de movimento mais estável (menos vetores soltos em áreas lisas)
+- Em um teste com fundo rolando, objeto rápido e HUD parado, a qualidade dos quadros gerados subiu de cerca de 22 dB para 30 dB (PSNR) e o erro no HUD caiu de 0,22 para menos de 0,03
+
+**Mudanças desde a v0.2.1:** https://github.com/viniciuswoz/FrameGen/compare/v0.2.1...v0.2.2
+
 ## v0.2.1 — Placa de vídeo detectada e otimizações
 
 ### ✨ Adicionado

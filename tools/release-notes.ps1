@@ -4,9 +4,11 @@
 param(
     [Parameter(Mandatory = $true)][string]$Tag,
     [string]$Out = "release-notes.md",
-    [string]$Changelog = (Join-Path $PSScriptRoot "..\CHANGELOG.md")
+    [string]$Changelog = ""
 )
 $ErrorActionPreference = "Stop"
+# $PSScriptRoot fica vazio no param() do Windows PowerShell 5.1 com -File
+if (-not $Changelog) { $Changelog = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..\CHANGELOG.md" }
 
 $lines = [System.IO.File]::ReadAllLines((Resolve-Path $Changelog), [System.Text.Encoding]::UTF8)
 $pattern = "^## " + [regex]::Escape($Tag) + "(\s|$)"
@@ -32,7 +34,8 @@ if ($section.Count -eq 0 -or ($section -join "").Trim() -eq "") {
     exit 1
 }
 
-[System.IO.File]::WriteAllText((Join-Path (Get-Location) $Out), $body, (New-Object System.Text.UTF8Encoding $false))
+$outPath = if ([System.IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path (Get-Location) $Out }
+[System.IO.File]::WriteAllText($outPath, $body, (New-Object System.Text.UTF8Encoding $false))
 if ($env:GITHUB_OUTPUT) {
     [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "title=$title`n", (New-Object System.Text.UTF8Encoding $false))
 }

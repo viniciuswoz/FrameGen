@@ -39,7 +39,7 @@ using Microsoft::WRL::ComPtr;
 static const int    kLevels        = 4;     // piramide: 1/2, 1/4, 1/8, 1/16
 static const int    kRadiusCoarse  = 4;     // raio de busca no nivel mais grosso
 static const int    kRadiusFine    = 2;     // raio de refinamento nos demais
-static const float  kLambda        = 0.01f; // suavidade do campo de movimento
+static const float  kLambda        = 0.03f; // suavidade do campo de movimento (maior = menos vetores soltos)
 
 // ---------------------------------------------------------------------------
 // Estado global
