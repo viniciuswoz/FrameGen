@@ -1,6 +1,6 @@
 <p align="center"><img src="res/framegen.png" width="128" alt="FrameGen"></p>
 
-# FrameGen — gerador de quadros para placas AMD (v0.2)
+# FrameGen — gerador de quadros para placas AMD (v0.2.1)
 
 Gera quadros intermediários a partir da captura de tela, no estilo do Lossless Scaling.
 Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também NVIDIA e Intel).
