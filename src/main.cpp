@@ -24,9 +24,11 @@
 #include <cstdio>
 #include <cstdint>
 #include <string>
+#include <cstring>
 #include <algorithm>
 #include <initializer_list>
 #include <utility>
+#include "ui.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -63,11 +65,13 @@ struct Tex {
     UINT w = 0, h = 0;
 };
 
+SharedState gState;                        // compartilhado com a janela de controle (ui.cpp)
+static auto& gRunning    = gState.running;
+static auto& gEnabled    = gState.enabled;
+static auto& gDebugFlow  = gState.debugFlow;
+static auto& gMultiplier = gState.multiplier;
+
 static HWND  gHwnd       = nullptr;
-static bool  gRunning    = true;
-static bool  gEnabled    = false;
-static bool  gDebugFlow  = false;
-static int   gMultiplier = 2;
 static bool  gResetHistory = true;
 
 static ComPtr<ID3D11Device>           gDev;
@@ -98,10 +102,14 @@ static double gQpcFreq = 1.0;
 // ---------------------------------------------------------------------------
 // Utilidades
 // ---------------------------------------------------------------------------
-static void Fail(const char* what, HRESULT hr)
+static void Fail(const char* what, HRESULT hr, const char* details = nullptr)
 {
     fprintf(stderr, "[ERRO] %s (hr=0x%08lX)\n", what, (unsigned long)hr);
-    MessageBoxA(nullptr, what, "FrameGen - erro", MB_ICONERROR);
+    std::string msg = what;
+    char code[32]; snprintf(code, sizeof(code), "\n\nCodigo: 0x%08lX", (unsigned long)hr);
+    msg += code;
+    if (details) { msg += "\n\n"; msg += details; }
+    MessageBoxA(nullptr, msg.c_str(), "FrameGen - erro", MB_ICONERROR);
     ExitProcess(1);
 }
 #define CHECK(x, msg) do { HRESULT _hr = (x); if (FAILED(_hr)) Fail(msg, _hr); } while (0)
@@ -156,8 +164,9 @@ static ComPtr<ID3DBlob> Compile(const char* entry, const char* target)
     HRESULT hr = D3DCompileFromFile(file.c_str(), nullptr, nullptr, entry, target,
                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
     if (FAILED(hr)) {
-        if (err) fprintf(stderr, "%s\n", (const char*)err->GetBufferPointer());
-        Fail("Falha ao compilar shaders/framegen.hlsl (veja o console)", hr);
+        const char* details = err ? (const char*)err->GetBufferPointer()
+                                  : "Verifique se a pasta 'shaders' esta junto do FrameGen.exe.";
+        Fail("Falha ao compilar shaders/framegen.hlsl", hr, details);
     }
     return code;
 }
@@ -309,7 +318,9 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
 // ---------------------------------------------------------------------------
 // Janela overlay (transparente a cliques, fora da captura)
 // ---------------------------------------------------------------------------
-enum { HK_TOGGLE = 1, HK_X2, HK_X3, HK_X4, HK_DEBUG, HK_QUIT };
+// Os mesmos ids servem para os atalhos e para os cliques da janela (ui.h)
+enum { HK_TOGGLE = CMD_TOGGLE, HK_X2 = CMD_X2, HK_X3 = CMD_X3, HK_X4 = CMD_X4,
+       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT };
 
 static void SetEnabled(bool on)
 {
@@ -317,7 +328,9 @@ static void SetEnabled(bool on)
     gResetHistory = true;
     ShowWindow(gHwnd, on ? SW_SHOWNOACTIVATE : SW_HIDE);
     if (on) SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    printf("FrameGen %s (%dx)\n", on ? "LIGADO" : "desligado", gMultiplier);
+    gState.fpsBase = 0; gState.fpsOut = 0;
+    printf("FrameGen %s (%dx)\n", on ? "LIGADO" : "desligado", gMultiplier.load());
+    UiRefresh();
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -333,6 +346,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case HK_DEBUG: gDebugFlow = !gDebugFlow; printf("Visualizar fluxo: %s\n", gDebugFlow ? "sim" : "nao"); break;
         case HK_QUIT: gRunning = false; break;
         }
+        UiRefresh();
         return 0;
     case WM_DESTROY: gRunning = false; PostQuitMessage(0); return 0;
     }
@@ -444,8 +458,17 @@ static bool StartDuplication()
 // ---------------------------------------------------------------------------
 // Loop principal
 // ---------------------------------------------------------------------------
-int main()
+int main(int argc, char** argv)
 {
+    // O app abre sem console; use "FrameGen.exe --console" para ver o log
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--console") == 0 && AllocConsole()) {
+            FILE* f;
+            freopen_s(&f, "CONOUT$", "w", stdout);
+            freopen_s(&f, "CONOUT$", "w", stderr);
+        }
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); gQpcFreq = double(f.QuadPart);
     gTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -458,7 +481,8 @@ int main()
            "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
 
     InitD3D();
-    while (!StartDuplication()) Sleep(500);
+    UiStart(gHwnd);
+    while (gRunning && !StartDuplication()) Sleep(500);
 
     double lastRealTime = 0, dtAvg = 1.0 / 60.0;
     double statT0 = NowSec(); int statReal = 0, statOut = 0;
@@ -532,8 +556,9 @@ int main()
         // Garante que o overlay continua por cima e mostra estatisticas
         double now = NowSec();
         if (now - statT0 >= 1.0) {
-            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (%dx)   ",
-                   statReal / (now - statT0), statOut / (now - statT0), n);
+            float fb = float(statReal / (now - statT0)), fo = float(statOut / (now - statT0));
+            gState.fpsBase = fb; gState.fpsOut = fo;
+            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (%dx)   ", fb, fo, n);
             fflush(stdout);
             statReal = statOut = 0; statT0 = now;
             SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

@@ -1,4 +1,6 @@
-# FrameGen — gerador de quadros para placas AMD (v0.1)
+<p align="center"><img src="res/framegen.png" width="128" alt="FrameGen"></p>
+
+# FrameGen — gerador de quadros para placas AMD (v0.2)
 
 Gera quadros intermediários a partir da captura de tela, no estilo do Lossless Scaling.
 Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também NVIDIA e Intel).
@@ -7,7 +9,9 @@ Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também
 1. Deixe o jogo em **tela cheia sem bordas** (borderless) no **monitor principal**.
    No modo tela cheia exclusiva o overlay não aparece por cima.
 2. Abra o `FrameGen.exe`. A pasta `shaders` precisa ficar junto dele.
-3. Volte ao jogo e use os atalhos:
+3. Na janela do FrameGen, ligue a **Geração de quadros** e escolha o multiplicador.
+   A janela mostra o FPS base e o de saída em tempo real.
+4. Volte ao jogo. Os atalhos globais continuam funcionando:
 
 | Atalho | Função |
 |---|---|
@@ -16,7 +20,7 @@ Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também
 | `Ctrl+Alt+V` | Mostra os vetores de movimento (debug) |
 | `Ctrl+Alt+Q` | Sair |
 
-O console mostra o FPS base e o FPS de saída.
+Fechar a janela encerra o programa. Para ver o log, abra com `FrameGen.exe --console`.
 
 **Dica:** limite o FPS do jogo (pelo próprio jogo ou pelo Radeon Chill) para
 `taxa do monitor ÷ multiplicador`. Exemplo: 144 Hz em 2x → limite de 72 FPS.
@@ -31,8 +35,11 @@ Desative o AFMF do driver enquanto usa o FrameGen.
 **Visual Studio 2022:** abra a pasta do projeto (ele detecta o `CMakeLists.txt`) e compile.
 **MinGW:**
 ```
-x86_64-w64-mingw32-g++ -std=c++17 -O2 src/main.cpp -o FrameGen.exe -ld3d11 -ldxgi -ldcomp -ld3dcompiler_47 -luser32 -static
+x86_64-w64-mingw32-windres res/framegen.rc -O coff -o framegen.res.o
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -mwindows src/main.cpp src/ui.cpp framegen.res.o -o FrameGen.exe -ld3d11 -ldxgi -ldcomp -ld3dcompiler_47 -ld2d1 -ldwrite -ldwmapi -lwindowscodecs -lole32 -luser32 -static
 ```
+
+O ícone (`res/framegen.ico`) é gerado por `python tools/make_icon.py` (precisa do Pillow).
 
 ## Como funciona
 ```
@@ -55,6 +62,6 @@ programa abre, então dá para editar o `framegen.hlsl` e só reabrir o programa
 
 ## Próximas etapas
 - **v0.2 — Upscaling:** captura do jogo rodando em janela menor e ampliação com FSR 1 (EASU + RCAS, de código aberto)
-- **v0.3 — Interface:** janela de configuração com Dear ImGui, perfis por jogo, overlay de FPS, atalhos configuráveis
+- **v0.3 — Interface:** perfis por jogo, overlay de FPS dentro do jogo, atalhos configuráveis
 - **v0.4 — Qualidade:** fluxo bidirecional, máscara de HUD, ritmo de quadros sincronizado com o VSync
 - **v0.5 — Desempenho:** migração para D3D12 com async compute
