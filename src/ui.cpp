@@ -52,7 +52,8 @@ static const uint32_t kAccent     = 0x8B5CF6;
 static const uint32_t kAccentHi   = 0xA78BFA;
 static const uint32_t kAccentDeep = 0x6D28D9;
 
-static const float W = 360.0f, H = 620.0f;   // tamanho da janela
+static const float W = 360.0f;              // largura da janela
+static float       H = 700.0f;              // altura (depende da secao da GPU, ver ComputeLayout)
 static const float M = 20.0f;                // margem lateral
 
 // Elementos clicaveis
@@ -63,11 +64,24 @@ static D2D1_RECT_F R(float x, float y, float w, float h) { return D2D1::RectF(x,
 static const D2D1_POINT_2F kClosePt = {24.0f, 24.0f};
 static const D2D1_POINT_2F kMinPt   = {44.0f, 24.0f};
 static const float         kDotR    = 6.0f;
-static const D2D1_RECT_F   kMainCard  = R(M, 220, W - 2 * M, 68);
-static const D2D1_RECT_F   kSeg       = R(M, 330, W - 2 * M, 42);
-static const D2D1_RECT_F   kStatBase  = R(M, 412, (W - 2 * M - 12) / 2, 92);
-static const D2D1_RECT_F   kStatOut   = R(M + (W - 2 * M - 12) / 2 + 12, 412, (W - 2 * M - 12) / 2, 92);
-static const D2D1_RECT_F   kDebugCard = R(M, 516, W - 2 * M, 54);
+static const float         kLogo      = 64.0f;
+static const D2D1_RECT_F   kMainCard  = R(M, 186, W - 2 * M, 64);
+static const D2D1_RECT_F   kSeg       = R(M, 286, W - 2 * M, 40);
+static const D2D1_RECT_F   kStatBase  = R(M, 362, (W - 2 * M - 12) / 2, 80);
+static const D2D1_RECT_F   kStatOut   = R(M + (W - 2 * M - 12) / 2 + 12, 362, (W - 2 * M - 12) / 2, 80);
+static const float         kRowH      = 22.0f;  // linhas de detalhe no cartao da GPU
+static D2D1_RECT_F         kGpuCard   = {};
+static D2D1_RECT_F         kDebugCard = {};
+static int                 gGpuRows   = 4;
+
+// A secao da GPU ganha uma linha extra em notebooks hibridos
+static void ComputeLayout()
+{
+    gGpuRows = gSysInfo.otherGpu[0] ? 5 : 4;
+    kGpuCard   = R(M, 482, W - 2 * M, 52 + gGpuRows * kRowH + 8);
+    kDebugCard = R(M, kGpuCard.bottom + 14, W - 2 * M, 50);
+    H = kDebugCard.bottom + 20;
+}
 
 static bool In(const D2D1_RECT_F& r, float x, float y)
 {
@@ -87,7 +101,9 @@ static ComPtr<ID2D1HwndRenderTarget> gRt;
 static ComPtr<ID2D1SolidColorBrush>  gBrush;
 static ComPtr<ID2D1Bitmap>           gLogo;
 
-static ComPtr<IDWriteTextFormat> fTitle, fStatus, fLabel, fSub, fSection, fSeg, fValue, fUnit, fBody, fFooter;
+static ComPtr<IDWriteTextFormat> fTitle, fStatus, fLabel, fSub, fSection, fSectionR, fSeg, fValue, fUnit, fBody,
+                                 fGpu, fPill, fRowValue;
+static ComPtr<IDWriteInlineObject> gEllipsis;
 
 static float gDpi = 96.0f;
 static int   gHover = H_NONE, gPressed = H_NONE;
@@ -149,7 +165,17 @@ static void CreateDeviceIndependent()
     fValue   = MakeFormat(display, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fUnit    = MakeFormat(text,    12, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fBody    = MakeFormat(text,    14, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
-    fFooter  = MakeFormat(text,    11, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_CENTER);
+    fSectionR= MakeFormat(text,    11, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_TRAILING);
+    fGpu     = MakeFormat(text,    14, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    fPill    = MakeFormat(text,    10, DWRITE_FONT_WEIGHT_BOLD,      DWRITE_TEXT_ALIGNMENT_CENTER);
+    fRowValue= MakeFormat(text,    12, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    // Nomes longos (GPU, driver) terminam em "..." em vez de vazar do cartao
+    if (fGpu && SUCCEEDED(gDw->CreateEllipsisTrimmingSign(fGpu.Get(), &gEllipsis))) {
+        DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        fGpu->SetTrimming(&trim, gEllipsis.Get());
+        fRowValue->SetTrimming(&trim, gEllipsis.Get());
+    }
 }
 
 // Carrega o icone do .exe no tamanho exato em pixels (reduzido com o filtro Fant)
@@ -189,7 +215,7 @@ static bool EnsureTarget()
     if (FAILED(gD2d->CreateHwndRenderTarget(rp, hp, &gRt))) return false;
     gRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     gRt->CreateSolidColorBrush(Hex(kText), &gBrush);
-    LoadLogo(76);
+    LoadLogo(kLogo);
     return true;
 }
 
@@ -284,27 +310,28 @@ static void Paint()
     }
 
     // Icone + titulo + status
-    if (gLogo) gRt->DrawBitmap(gLogo.Get(), R(W / 2 - 38, 52, 76, 76));
-    Text(L"FrameGen", fTitle.Get(), R(0, 140, W, 36), Hex(kText));
+    if (gLogo) gRt->DrawBitmap(gLogo.Get(), R(W / 2 - kLogo / 2, 44, kLogo, kLogo));
+    Text(L"FrameGen", fTitle.Get(), R(0, 112, W, 36), Hex(kText));
     {
         wchar_t s[64];
         if (on) swprintf(s, 64, L"Ativo · %dx", mult);
         else    swprintf(s, 64, L"Desligado");
         float tw = TextWidth(s, fStatus.Get());
         float x = W / 2 - (tw + 14) / 2;
-        gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4, 188), 3.5f, 3.5f),
+        gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4, 160), 3.5f, 3.5f),
                          B(Mix(Hex(0x55506A), Hex(kAccentHi), aGlow)));
-        Text(s, fStatus.Get(), R(x + 14, 178, tw + 4, 20), Hex(kTextDim));
+        Text(s, fStatus.Get(), R(x + 14, 150, tw + 4, 20), Hex(kTextDim));
     }
 
     // Interruptor principal
     Card(kMainCard, 16, aHover[H_MAIN]);
-    Text(L"Geração de quadros", fLabel.Get(), R(kMainCard.left + 18, kMainCard.top + 13, 220, 22), Hex(kText));
-    Text(L"Ctrl+Alt+F", fSub.Get(), R(kMainCard.left + 18, kMainCard.top + 35, 220, 18), Hex(kTextDim));
-    Switch(kMainCard.right - 18 - 51, kMainCard.top + (68 - 31) / 2, 51, 31, aMain);
+    Text(L"Geração de quadros", fLabel.Get(), R(kMainCard.left + 18, kMainCard.top + 11, 220, 22), Hex(kText));
+    Text(L"Ctrl+Alt+F", fSub.Get(), R(kMainCard.left + 18, kMainCard.top + 33, 220, 18), Hex(kTextDim));
+    Switch(kMainCard.right - 18 - 51, kMainCard.top + (64 - 31) / 2, 51, 31, aMain);
 
     // Multiplicador (controle segmentado)
-    Text(L"MULTIPLICADOR", fSection.Get(), R(M + 4, 306, 200, 18), Hex(kTextDim));
+    Text(L"MULTIPLICADOR", fSection.Get(), R(M + 4, 262, 200, 18), Hex(kTextDim));
+    Text(L"Ctrl+Alt+2/3/4", fSectionR.Get(), R(W - M - 204, 262, 200, 18), Hex(0x5E5A6E));
     gRt->FillRoundedRectangle(D2D1::RoundedRect(kSeg, 12, 12), B(Hex(kCard)));
     {
         const float pad = 4, sw = (kSeg.right - kSeg.left - 2 * pad) / 3;
@@ -329,7 +356,7 @@ static void Paint()
     }
 
     // Desempenho
-    Text(L"DESEMPENHO", fSection.Get(), R(M + 4, 388, 200, 18), Hex(kTextDim));
+    Text(L"DESEMPENHO", fSection.Get(), R(M + 4, 338, 200, 18), Hex(kTextDim));
     {
         const D2D1_RECT_F cards[2] = {kStatBase, kStatOut};
         const wchar_t* names[2] = {L"Base", L"Saída"};
@@ -342,9 +369,44 @@ static void Paint()
             if (on && vals[i] > 0.5f) swprintf(v, 16, L"%.0f", vals[i]);
             else swprintf(v, 16, L"—");
             D2D1_COLOR_F vc = i == 1 ? Mix(Hex(kText), Hex(kAccentHi), aGlow) : Hex(kText);
-            Text(v, fValue.Get(), R(c.left + 14, c.top + 34, 130, 44), vc);
+            Text(v, fValue.Get(), R(c.left + 14, c.top + 28, 130, 44), vc);
             float tw = TextWidth(v, fValue.Get());
-            Text(L"FPS", fUnit.Get(), R(c.left + 14 + tw + 4, c.top + 50, 40, 20), Hex(kTextDim));
+            Text(L"FPS", fUnit.Get(), R(c.left + 14 + tw + 4, c.top + 44, 40, 20), Hex(kTextDim));
+        }
+    }
+
+    // Dica de limite de FPS: taxa do monitor / multiplicador
+    {
+        wchar_t tip[96];
+        unsigned hz = gSysInfo.refreshHz;
+        swprintf(tip, 96, L"Dica: limite o jogo a %u FPS  (%u Hz \u00F7 %dx)", hz / (unsigned)mult, hz, mult);
+        Text(tip, fSub.Get(), R(M + 4, kStatBase.bottom + 8, W - 2 * M - 8, 18), Hex(0x6E6A80));
+    }
+
+    // Placa de video detectada
+    Text(L"PLACA DE V\u00CDDEO", fSection.Get(), R(M + 4, kGpuCard.top - 24, 200, 18), Hex(kTextDim));
+    Text(L"detectada automaticamente", fSectionR.Get(), R(W - M - 204, kGpuCard.top - 24, 200, 18), Hex(0x5E5A6E));
+    Card(kGpuCard, 16, 0);
+    {
+        const float l = kGpuCard.left + 16, r = kGpuCard.right - 16, t = kGpuCard.top;
+        // Selo do fabricante
+        const wchar_t* vendor = gSysInfo.vendor[0] ? gSysInfo.vendor : L"GPU";
+        float pw = TextWidth(vendor, fPill.Get()) + 14;
+        D2D1_RECT_F pill = R(l, t + 15, pw, 20);
+        gRt->FillRoundedRectangle(D2D1::RoundedRect(pill, 6, 6), B(Hex(kAccent, 0.18f)));
+        Text(vendor, fPill.Get(), pill, Hex(kAccentHi));
+        Text(gSysInfo.gpu[0] ? gSysInfo.gpu : L"Detectando\u2026", fGpu.Get(),
+             D2D1::RectF(pill.right + 10, t + 12, r, t + 38), Hex(kText));
+        gRt->FillRectangle(D2D1::RectF(l, t + 50, r, t + 51), B(Hex(0xFFFFFF, 0.06f)));
+
+        const wchar_t* labels[5] = {L"Driver", L"Mem\u00F3ria", L"API", L"Monitor", L"Outra GPU"};
+        const wchar_t* values[5] = {gSysInfo.driver, gSysInfo.memory, gSysInfo.api, gSysInfo.display,
+                                    gSysInfo.otherGpu};
+        for (int i = 0; i < gGpuRows; i++) {
+            float y = t + 56 + i * kRowH;
+            Text(labels[i], fSub.Get(), D2D1::RectF(l, y, l + 90, y + kRowH), Hex(kTextDim));
+            Text(values[i][0] ? values[i] : L"\u2014", fRowValue.Get(), D2D1::RectF(l + 80, y, r, y + kRowH),
+                 i == 4 ? Hex(kAccentHi) : Hex(0xD4D0E0));
         }
     }
 
@@ -352,10 +414,8 @@ static void Paint()
     Card(kDebugCard, 16, aHover[H_DEBUG]);
     Text(L"Mostrar vetores de movimento", fBody.Get(),
          R(kDebugCard.left + 18, kDebugCard.top, 240, kDebugCard.bottom - kDebugCard.top), Hex(kText));
-    Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (54 - 24) / 2, 40, 24, aDebug);
+    Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (50 - 24) / 2, 40, 24, aDebug);
 
-    // Rodape
-    Text(L"Ctrl+Alt+2/3/4 multiplicador  ·  Ctrl+Alt+Q sair", fFooter.Get(), R(0, 584, W, 20), Hex(0x5E5A6E));
 
     HRESULT hr = gRt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) { gRt.Reset(); gBrush.Reset(); gLogo.Reset(); }
@@ -531,7 +591,7 @@ static LRESULT CALLBACK UiProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const RECT* r = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        if (gRt) { gRt->SetDpi(gDpi, gDpi); LoadLogo(76); }
+        if (gRt) { gRt->SetDpi(gDpi, gDpi); LoadLogo(kLogo); }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -557,6 +617,7 @@ static DWORD WINAPI UiThread(LPVOID)
 {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     CreateDeviceIndependent();
+    ComputeLayout();
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc = {sizeof(wc)};

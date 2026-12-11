@@ -18,6 +18,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
+#include <avrt.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -66,6 +67,7 @@ struct Tex {
 };
 
 SharedState gState;                        // compartilhado com a janela de controle (ui.cpp)
+SystemInfo  gSysInfo;                      // placa de video e monitor detectados
 static auto& gRunning    = gState.running;
 static auto& gEnabled    = gState.enabled;
 static auto& gDebugFlow  = gState.debugFlow;
@@ -384,6 +386,87 @@ static void CreateOverlay(const RECT& r)
 }
 
 // ---------------------------------------------------------------------------
+// Deteccao da placa de video e do monitor (mostrado na janela de controle)
+// ---------------------------------------------------------------------------
+static const wchar_t* VendorName(UINT id)
+{
+    switch (id) {
+    case 0x1002: case 0x1022: return L"AMD";
+    case 0x10DE: return L"NVIDIA";
+    case 0x8086: return L"Intel";
+    case 0x1414: return L"Microsoft";
+    case 0x5143: return L"Qualcomm";
+    }
+    return L"GPU";
+}
+
+static void FormatMemory(wchar_t* out, size_t n, const DXGI_ADAPTER_DESC1& ad)
+{
+    const double gb = 1024.0 * 1024.0 * 1024.0;
+    if (ad.DedicatedVideoMemory >= 512ull * 1024 * 1024)
+        swprintf(out, n, L"%.0f GB dedicada", ad.DedicatedVideoMemory / gb);
+    else
+        swprintf(out, n, L"%.1f GB compartilhada", ad.SharedSystemMemory / gb);
+}
+
+static void DetectSystem(IDXGIFactory2* factory, IDXGIAdapter1* adapter, D3D_FEATURE_LEVEL fl)
+{
+    SystemInfo& si = gSysInfo;
+    DXGI_ADAPTER_DESC1 ad; adapter->GetDesc1(&ad);
+    wcsncpy_s(si.gpu, ad.Description, _TRUNCATE);
+    wcsncpy_s(si.vendor, VendorName(ad.VendorId), _TRUNCATE);
+    FormatMemory(si.memory, 64, ad);
+
+    // Versao do driver (UMD), ex.: 32.0.21025.1000
+    LARGE_INTEGER umd = {};
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+        swprintf(si.driver, 64, L"%u.%u.%u.%u", HIWORD(umd.HighPart), LOWORD(umd.HighPart),
+                 HIWORD(umd.LowPart), LOWORD(umd.LowPart));
+    else
+        wcsncpy_s(si.driver, L"desconhecido", _TRUNCATE);
+
+    const wchar_t* fls = L"11_0";
+    switch (fl) {
+    case D3D_FEATURE_LEVEL_12_1: fls = L"12_1"; break;
+    case D3D_FEATURE_LEVEL_12_0: fls = L"12_0"; break;
+    case D3D_FEATURE_LEVEL_11_1: fls = L"11_1"; break;
+    default: break;
+    }
+    swprintf(si.api, 64, L"Direct3D 11 \u00B7 FL %ls", fls);
+
+    // Resolucao e taxa de atualizacao do monitor principal
+    DXGI_OUTPUT_DESC od; gOutput->GetDesc(&od);
+    MONITORINFOEXW mi = {}; mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(od.Monitor, &mi);
+    DEVMODEW dm = {}; dm.dmSize = sizeof(dm);
+    si.refreshHz = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+    if (si.refreshHz <= 1) si.refreshHz = 60;   // 0/1 = "padrao do hardware"
+    swprintf(si.display, 64, L"%ld\u00D7%ld \u00B7 %u Hz",
+             (long)(od.DesktopCoordinates.right - od.DesktopCoordinates.left),
+             (long)(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top), si.refreshHz);
+
+    // Notebook hibrido: outra GPU com mais memoria que nao esta ligada ao monitor.
+    // A captura precisa rodar na GPU do monitor, entao so avisamos.
+    ComPtr<IDXGIAdapter1> other;
+    UINT64 best = ad.DedicatedVideoMemory;
+    for (UINT a = 0; factory->EnumAdapters1(a, &other) != DXGI_ERROR_NOT_FOUND; a++, other.Reset()) {
+        DXGI_ADAPTER_DESC1 od1; other->GetDesc1(&od1);
+        if (od1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        if (od1.AdapterLuid.LowPart == ad.AdapterLuid.LowPart && od1.AdapterLuid.HighPart == ad.AdapterLuid.HighPart) continue;
+        if (od1.DedicatedVideoMemory > best) {
+            best = od1.DedicatedVideoMemory;
+            wcsncpy_s(si.otherGpu, od1.Description, _TRUNCATE);
+        }
+    }
+
+    wprintf(L"GPU: %ls (%ls) | Driver %ls | %ls | %ls | %ls\n",
+            si.gpu, si.vendor, si.driver, si.memory, si.api, si.display);
+    if (si.otherGpu[0])
+        wprintf(L"Aviso: o monitor esta ligado em \"%ls\", mas existe \"%ls\". "
+                L"O FrameGen roda na GPU do monitor.\n", si.gpu, si.otherGpu);
+}
+
+// ---------------------------------------------------------------------------
 // Inicializacao D3D / captura / composicao
 // ---------------------------------------------------------------------------
 static void InitD3D()
@@ -405,20 +488,28 @@ static void InitD3D()
     }
     Fail("Monitor principal nao encontrado", E_FAIL);
 found:
-    {
-        DXGI_ADAPTER_DESC1 ad; adapter->GetDesc1(&ad);
-        wprintf(L"GPU: %ls\n", ad.Description);
-    }
     CHECK(output.As(&gOutput), "IDXGIOutput1");
 
-    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION,
-                            &gDev, nullptr, &gCtx), "D3D11CreateDevice");
+    // Pede o feature level mais alto que a placa suportar (os shaders usam SM 5.0,
+    // mas um FL maior libera otimizacoes do driver). O runtime antigo sem 11_1
+    // devolve E_INVALIDARG; nesse caso tenta sem ele.
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
+                                        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    const UINT devFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, devFlags,
+                                   levels, 4, D3D11_SDK_VERSION, &gDev, &got, &gCtx);
+    if (hr == E_INVALIDARG)
+        hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, devFlags,
+                               levels + 3, 1, D3D11_SDK_VERSION, &gDev, &got, &gCtx);
+    CHECK(hr, "D3D11CreateDevice (a placa precisa suportar DirectX 11)");
 
     ComPtr<IDXGIDevice1> dxgiDev;
     CHECK(gDev.As(&dxgiDev), "IDXGIDevice1");
     dxgiDev->SetMaximumFrameLatency(1);       // menos latencia
+    dxgiDev->SetGPUThreadPriority(7);         // nosso trabalho de GPU passa na frente (melhor ritmo)
+
+    DetectSystem(factory.Get(), adapter.Get(), got);
 
     DXGI_OUTPUT_DESC od; gOutput->GetDesc(&od);
     CreateOverlay(od.DesktopCoordinates);
@@ -429,7 +520,7 @@ found:
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.BufferCount = 2; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;   // modelo flip moderno
     sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE; sd.Scaling = DXGI_SCALING_STRETCH;
     CHECK(factory->CreateSwapChainForComposition(gDev.Get(), &sd, nullptr, &gSwap),
           "CreateSwapChainForComposition");
@@ -474,6 +565,10 @@ int main(int argc, char** argv)
     gTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!gTimer) gTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // MMCSS "Games": o agendador do Windows trata o loop de quadros como tarefa de jogo
+    DWORD mmcssIdx = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Games", &mmcssIdx);
+    if (mmcss) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_HIGH);
 
     printf("=== FrameGen ===\n"
            "Ctrl+Alt+F liga/desliga | Ctrl+Alt+2/3/4 multiplicador | "

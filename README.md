@@ -10,7 +10,9 @@ Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também
    No modo tela cheia exclusiva o overlay não aparece por cima.
 2. Abra o `FrameGen.exe`. A pasta `shaders` precisa ficar junto dele.
 3. Na janela do FrameGen, ligue a **Geração de quadros** e escolha o multiplicador.
-   A janela mostra o FPS base e o de saída em tempo real.
+   A janela mostra o FPS base e o de saída em tempo real, a placa de vídeo detectada
+   (fabricante, driver, memória, feature level do Direct3D), o monitor (resolução e Hz)
+   e o limite de FPS recomendado para o multiplicador escolhido.
 4. Volte ao jogo. Os atalhos globais continuam funcionando:
 
 | Atalho | Função |
@@ -36,7 +38,7 @@ Desative o AFMF do driver enquanto usa o FrameGen.
 **MinGW:**
 ```
 x86_64-w64-mingw32-windres res/framegen.rc -O coff -o framegen.res.o
-x86_64-w64-mingw32-g++ -std=c++17 -O2 -mwindows src/main.cpp src/ui.cpp framegen.res.o -o FrameGen.exe -ld3d11 -ldxgi -ldcomp -ld3dcompiler_47 -ld2d1 -ldwrite -ldwmapi -lwindowscodecs -lole32 -luser32 -static
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -mwindows src/main.cpp src/ui.cpp framegen.res.o -o FrameGen.exe -ld3d11 -ldxgi -ldcomp -ld3dcompiler_47 -ld2d1 -ldwrite -ldwmapi -lwindowscodecs -lole32 -lavrt -luser32 -static
 ```
 
 O ícone (`res/framegen.ico`) é gerado por `python tools/make_icon.py` (precisa do Pillow).
@@ -51,6 +53,11 @@ Captura (Desktop Duplication)
     deslocados pelo vetor, com tratamento de oclusão       (PS_Interp)
   → overlay DirectComposition, excluído da própria captura
 ```
+Otimizações ativadas automaticamente: o feature level mais alto que a placa suporta
+(até 12_1), swapchain no modelo *flip discard*, prioridade de GPU elevada
+(`SetGPUThreadPriority`) e a thread de quadros registrada no MMCSS como "Games".
+Em notebooks híbridos, o FrameGen avisa quando existe uma GPU mais forte que não
+está ligada ao monitor (a captura sempre roda na GPU do monitor).
 Os parâmetros de qualidade ficam no topo do `main.cpp`
 (`kRadiusCoarse`, `kRadiusFine`, `kLambda`). Os shaders são compilados quando o
 programa abre, então dá para editar o `framegen.hlsl` e só reabrir o programa.

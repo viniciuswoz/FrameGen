@@ -22,6 +22,19 @@ struct SharedState {
 };
 extern SharedState gState;
 
+// Preenchido uma vez pelo main.cpp antes de UiStart (so leitura depois)
+struct SystemInfo {
+    wchar_t  gpu[128]      = L"";
+    wchar_t  vendor[16]    = L"";
+    wchar_t  driver[64]    = L"";
+    wchar_t  memory[64]    = L"";
+    wchar_t  api[64]       = L"";
+    wchar_t  display[64]   = L"";
+    wchar_t  otherGpu[128] = L"";   // GPU mais forte fora do monitor (notebook hibrido)
+    unsigned refreshHz     = 60;
+};
+extern SystemInfo gSysInfo;
+
 // Abre a janela de controle. Os cliques viram WM_HOTKEY postados em `overlay`.
 void UiStart(HWND overlay);
 // Pede para a janela se redesenhar (chamar apos mudar o estado).
