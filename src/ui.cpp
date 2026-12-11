@@ -52,35 +52,56 @@ static const uint32_t kAccent     = 0x8B5CF6;
 static const uint32_t kAccentHi   = 0xA78BFA;
 static const uint32_t kAccentDeep = 0x6D28D9;
 
-static const float W = 360.0f;              // largura da janela
-static float       H = 700.0f;              // altura (depende da secao da GPU, ver ComputeLayout)
-static const float M = 20.0f;                // margem lateral
+static const float W = 720.0f;              // largura da janela (duas colunas)
+static float       H = 480.0f;              // altura (depende da secao da GPU, ver ComputeLayout)
+static const float M = 24.0f;               // margem
+static const float kColW = (W - 3 * M) / 2; // largura de cada coluna
+static const float kColL = M;               // x da coluna da esquerda (controles)
+static const float kColR = 2 * M + kColW;   // x da coluna da direita (informacoes)
+static const float kBodyY = 124.0f;         // onde comecam as colunas, abaixo do cabecalho
+static const float kLabelH = 22.0f;         // titulo de secao acima de cada bloco
 
 // Elementos clicaveis
-enum Hit { H_NONE, H_CLOSE, H_MIN, H_MAIN, H_SEG2, H_SEG3, H_SEG4, H_DEBUG };
+enum Hit { H_NONE, H_CLOSE, H_MIN, H_MAIN, H_SEG2, H_SEG3, H_SEG4, H_DEBUG, H_GEN0, H_GEN1, H_GEN2,
+           H_FPS0, H_FPS1, H_FPS2, H_COUNT };
 
 static D2D1_RECT_F R(float x, float y, float w, float h) { return D2D1::RectF(x, y, x + w, y + h); }
 
 static const D2D1_POINT_2F kClosePt = {24.0f, 24.0f};
 static const D2D1_POINT_2F kMinPt   = {44.0f, 24.0f};
 static const float         kDotR    = 6.0f;
-static const float         kLogo      = 64.0f;
-static const D2D1_RECT_F   kMainCard  = R(M, 186, W - 2 * M, 64);
-static const D2D1_RECT_F   kSeg       = R(M, 286, W - 2 * M, 40);
-static const D2D1_RECT_F   kStatBase  = R(M, 362, (W - 2 * M - 12) / 2, 80);
-static const D2D1_RECT_F   kStatOut   = R(M + (W - 2 * M - 12) / 2 + 12, 362, (W - 2 * M - 12) / 2, 80);
+static const float         kLogo    = 52.0f;
+static const D2D1_RECT_F   kLogoRect  = R(M, 50, kLogo, kLogo);
+
+// Coluna da esquerda (ritmo): liga/desliga, FPS do jogo, multiplicador e o
+// resultado na tela, e a opcao avancada embaixo
+static const D2D1_RECT_F   kMainCard  = R(kColL, kBodyY + kLabelH, kColW, 64);
+static const D2D1_RECT_F   kFpsSeg    = R(kColL, kMainCard.bottom + 16 + kLabelH, kColW, 40);
+static const D2D1_RECT_F   kSeg       = R(kColL, kFpsSeg.bottom + 16 + kLabelH, kColW, 40);
+static const D2D1_RECT_F   kTip       = R(kColL, kSeg.bottom + 10, kColW, 34);
+
+// Coluna da direita: taxa de quadros, gerador, placa de video
+static const float         kStatW     = (kColW - 12) / 2;
+static const D2D1_RECT_F   kStatBase  = R(kColR, kBodyY + kLabelH, kStatW, 80);
+static const D2D1_RECT_F   kStatOut   = R(kColR + kStatW + 12, kBodyY + kLabelH, kStatW, 80);
+static const D2D1_RECT_F   kGen       = R(kColR, kStatBase.bottom + 16 + kLabelH, kColW, 40);
 static const float         kRowH      = 22.0f;  // linhas de detalhe no cartao da GPU
 static D2D1_RECT_F         kGpuCard   = {};
 static D2D1_RECT_F         kDebugCard = {};
 static int                 gGpuRows   = 4;
 
-// A secao da GPU ganha uma linha extra em notebooks hibridos
+// A secao da GPU ganha uma linha extra em notebooks hibridos. As duas colunas
+// terminam na mesma altura: o que for mais baixo e esticado.
 static void ComputeLayout()
 {
     gGpuRows = gSysInfo.otherGpu[0] ? 5 : 4;
-    kGpuCard   = R(M, 482, W - 2 * M, 52 + gGpuRows * kRowH + 8);
-    kDebugCard = R(M, kGpuCard.bottom + 14, W - 2 * M, 50);
-    H = kDebugCard.bottom + 20;
+    const float gpuTop = kGen.bottom + 16 + kLabelH;
+    const float gpuContent = gpuTop + 52 + gGpuRows * kRowH + 10;
+    const float debugMin = kTip.bottom + 16 + kLabelH + 50;
+    const float bottom = std::max(gpuContent, debugMin);
+    kGpuCard   = D2D1::RectF(kColR, gpuTop, kColR + kColW, bottom);
+    kDebugCard = D2D1::RectF(kColL, bottom - 50, kColL + kColW, bottom);
+    H = bottom + M;
 }
 
 static bool In(const D2D1_RECT_F& r, float x, float y)
@@ -101,7 +122,7 @@ static ComPtr<ID2D1HwndRenderTarget> gRt;
 static ComPtr<ID2D1SolidColorBrush>  gBrush;
 static ComPtr<ID2D1Bitmap>           gLogo;
 
-static ComPtr<IDWriteTextFormat> fTitle, fStatus, fLabel, fSub, fSection, fSectionR, fSeg, fValue, fUnit, fBody,
+static ComPtr<IDWriteTextFormat> fTitleL, fStatus, fLabel, fSub, fSection, fSectionR, fSeg, fSegSmall, fValue, fUnit, fBody,
                                  fGpu, fPill, fRowValue;
 static ComPtr<IDWriteInlineObject> gEllipsis;
 
@@ -110,8 +131,8 @@ static int   gHover = H_NONE, gPressed = H_NONE;
 static bool  gTracking = false;
 
 // Animacoes (0..1 ou indice continuo)
-static float aMain = 0, aDebug = 0, aSeg = 0, aGlow = 0;
-static float aHover[8] = {};
+static float aMain = 0, aDebug = 0, aSeg = 0, aGen = 0, aFps = 0, aGlow = 0;
+static float aHover[H_COUNT] = {};
 static LARGE_INTEGER gLastTick = {};
 static bool  gAnimating = false;
 enum { TIMER_STATS = 1, TIMER_ANIM = 2 };
@@ -156,12 +177,13 @@ static void CreateDeviceIndependent()
     const wchar_t* display = variable ? L"Segoe UI Variable Display" : L"Segoe UI";
     const wchar_t* text    = variable ? L"Segoe UI Variable Text"    : L"Segoe UI";
 
-    fTitle   = MakeFormat(display, 26, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    fTitleL  = MakeFormat(display, 24, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fStatus  = MakeFormat(text,    13, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
     fLabel   = MakeFormat(text,    15, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fSub     = MakeFormat(text,    12, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
     fSection = MakeFormat(text,    11, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fSeg     = MakeFormat(text,    14, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    fSegSmall= MakeFormat(text,    13, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
     fValue   = MakeFormat(display, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fUnit    = MakeFormat(text,    12, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
     fBody    = MakeFormat(text,    14, DWRITE_FONT_WEIGHT_NORMAL,    DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -259,6 +281,52 @@ static void Switch(float x, float y, float w, float h, float k)
     gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), kr, kr), B(Hex(0xFFFFFF)));
 }
 
+// Titulo de secao (MAIUSCULAS) acima de um bloco, com dica opcional a direita
+static void Section(const wchar_t* title, const wchar_t* hint, float x, float blockTop)
+{
+    D2D1_RECT_F r = R(x + 4, blockTop - kLabelH, kColW - 8, 16);
+    Text(title, fSection.Get(), r, Hex(kTextDim));
+    if (hint) Text(hint, fSectionR.Get(), r, Hex(0x5E5A6E));
+}
+
+static int FpsIndex()
+{
+    const int f = gState.baseFps.load();
+    return f <= 30 ? 0 : (f <= 60 ? 1 : 2);
+}
+
+static const wchar_t* GeneratorLabel()
+{
+    switch (gState.generator.load()) {
+    case GEN_FAST:     return L"Desempenho";
+    case GEN_BALANCED: return L"Equilibrado";
+    default:           return L"Qualidade";
+    }
+}
+
+// Controle segmentado de 3 opcoes com indicador deslizante (pos = 0..2, animado)
+static void Segmented(D2D1_RECT_F r, const wchar_t* const labels[3], float pos, int firstHit, IDWriteTextFormat* fmt)
+{
+    gRt->FillRoundedRectangle(D2D1::RoundedRect(r, 12, 12), B(Hex(kCard)));
+    const float pad = 4, sw = (r.right - r.left - 2 * pad) / 3;
+    D2D1_RECT_F ind = R(r.left + pad + sw * pos, r.top + pad, sw, r.bottom - r.top - 2 * pad);
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, Hex(kAccent)}, {1.0f, Hex(0x7C3AED)}};
+    ComPtr<ID2D1GradientStopCollection> sc;
+    gRt->CreateGradientStopCollection(stops, 2, &sc);
+    ComPtr<ID2D1LinearGradientBrush> lg;
+    gRt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, ind.top), D2D1::Point2F(0, ind.bottom)),
+        sc.Get(), &lg);
+    if (lg) gRt->FillRoundedRectangle(D2D1::RoundedRect(ind, 9, 9), lg.Get());
+
+    for (int i = 0; i < 3; i++) {
+        D2D1_RECT_F cell = R(r.left + pad + sw * i, r.top, sw, r.bottom - r.top);
+        float sel = std::max(0.0f, 1.0f - std::fabs(pos - i));
+        D2D1_COLOR_F c = Mix(Mix(Hex(kTextDim), Hex(kText), aHover[firstHit + i] * 0.7f), Hex(0xFFFFFF), sel);
+        Text(labels[i], fmt, cell, c);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Desenho da janela
 // ---------------------------------------------------------------------------
@@ -282,9 +350,9 @@ static void Paint()
         gRt->CreateGradientStopCollection(stops, 2, &sc);
         ComPtr<ID2D1RadialGradientBrush> rg;
         gRt->CreateRadialGradientBrush(
-            D2D1::RadialGradientBrushProperties(D2D1::Point2F(W / 2, 100), D2D1::Point2F(0, 0), 190, 150),
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(M + kLogo / 2, 76), D2D1::Point2F(0, 0), 260, 150),
             sc.Get(), &rg);
-        if (rg) gRt->FillRectangle(R(0, 0, W, 300), rg.Get());
+        if (rg) gRt->FillRectangle(R(0, 0, W, 240), rg.Get());
     }
 
     // Botoes da janela (bolinhas no canto, estilo macOS, em tons de roxo)
@@ -309,83 +377,97 @@ static void Paint()
         }
     }
 
-    // Icone + titulo + status
-    if (gLogo) gRt->DrawBitmap(gLogo.Get(), R(W / 2 - kLogo / 2, 44, kLogo, kLogo));
-    Text(L"FrameGen", fTitle.Get(), R(0, 112, W, 36), Hex(kText));
+    // Cabecalho: icone + titulo + status, alinhados a esquerda
+    if (gLogo) gRt->DrawBitmap(gLogo.Get(), kLogoRect);
+    const float hx = kLogoRect.right + 14;
+    Text(L"FrameGen", fTitleL.Get(), R(hx, 50, 300, 30), Hex(kText));
     {
         wchar_t s[64];
-        if (on) swprintf(s, 64, L"Ativo · %dx", mult);
+        if (on) swprintf(s, 64, L"Ativo \u00B7 %dx \u00B7 %ls", mult, GeneratorLabel());
         else    swprintf(s, 64, L"Desligado");
-        float tw = TextWidth(s, fStatus.Get());
-        float x = W / 2 - (tw + 14) / 2;
-        gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4, 160), 3.5f, 3.5f),
+        gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx + 4, 91), 3.5f, 3.5f),
                          B(Mix(Hex(0x55506A), Hex(kAccentHi), aGlow)));
-        Text(s, fStatus.Get(), R(x + 14, 150, tw + 4, 20), Hex(kTextDim));
+        Text(s, fStatus.Get(), R(hx + 14, 81, 360, 20), Hex(kTextDim));
     }
+    Text(L"Ctrl+Alt+Q sair", fSectionR.Get(), R(W - M - 200, 81, 200, 20), Hex(0x5E5A6E));
 
-    // Interruptor principal
+    // ---------------- Coluna da esquerda ----------------
+    Section(L"GERA\u00C7\u00C3O", nullptr, kColL, kMainCard.top);
     Card(kMainCard, 16, aHover[H_MAIN]);
-    Text(L"Geração de quadros", fLabel.Get(), R(kMainCard.left + 18, kMainCard.top + 11, 220, 22), Hex(kText));
+    Text(L"Gera\u00E7\u00E3o de quadros", fLabel.Get(), R(kMainCard.left + 18, kMainCard.top + 11, 220, 22), Hex(kText));
     Text(L"Ctrl+Alt+F", fSub.Get(), R(kMainCard.left + 18, kMainCard.top + 33, 220, 18), Hex(kTextDim));
     Switch(kMainCard.right - 18 - 51, kMainCard.top + (64 - 31) / 2, 51, 31, aMain);
 
-    // Multiplicador (controle segmentado)
-    Text(L"MULTIPLICADOR", fSection.Get(), R(M + 4, 262, 200, 18), Hex(kTextDim));
-    Text(L"Ctrl+Alt+2/3/4", fSectionR.Get(), R(W - M - 204, 262, 200, 18), Hex(0x5E5A6E));
-    gRt->FillRoundedRectangle(D2D1::RoundedRect(kSeg, 12, 12), B(Hex(kCard)));
+    Section(L"MULTIPLICADOR", L"Ctrl+Alt+2/3/4", kColL, kSeg.top);
     {
-        const float pad = 4, sw = (kSeg.right - kSeg.left - 2 * pad) / 3;
-        // Indicador deslizante com degrade
-        D2D1_RECT_F ind = R(kSeg.left + pad + sw * aSeg, kSeg.top + pad, sw, kSeg.bottom - kSeg.top - 2 * pad);
-        D2D1_GRADIENT_STOP stops[2] = {{0.0f, Hex(kAccent)}, {1.0f, Hex(0x7C3AED)}};
-        ComPtr<ID2D1GradientStopCollection> sc;
-        gRt->CreateGradientStopCollection(stops, 2, &sc);
-        ComPtr<ID2D1LinearGradientBrush> lg;
-        gRt->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, ind.top), D2D1::Point2F(0, ind.bottom)),
-            sc.Get(), &lg);
-        if (lg) gRt->FillRoundedRectangle(D2D1::RoundedRect(ind, 9, 9), lg.Get());
-
         const wchar_t* labels[3] = {L"2x", L"3x", L"4x"};
-        for (int i = 0; i < 3; i++) {
-            D2D1_RECT_F cell = R(kSeg.left + pad + sw * i, kSeg.top, sw, kSeg.bottom - kSeg.top);
-            float sel = std::max(0.0f, 1.0f - std::fabs(aSeg - i));
-            D2D1_COLOR_F c = Mix(Mix(Hex(kTextDim), Hex(kText), aHover[H_SEG2 + i] * 0.7f), Hex(0xFFFFFF), sel);
-            Text(labels[i], fSeg.Get(), cell, c);
-        }
+        Segmented(kSeg, labels, aSeg, H_SEG2, fSeg.Get());
     }
 
-    // Desempenho
-    Text(L"DESEMPENHO", fSection.Get(), R(M + 4, 338, 200, 18), Hex(kTextDim));
+    {
+        static const wchar_t* hints[3] = {L"mais leve \u00B7 Ctrl+Alt+G", L"meio-termo \u00B7 Ctrl+Alt+G",
+                                          L"menos distor\u00E7\u00E3o \u00B7 Ctrl+Alt+G"};
+        const int g = std::clamp(gState.generator.load(), 0, 2);
+        Section(L"GERADOR", hints[g], kColR, kGen.top);
+        const wchar_t* labels[3] = {L"Desempenho", L"Equilibrado", L"Qualidade"};
+        Segmented(kGen, labels, aGen, H_GEN0, fSegSmall.Get());
+    }
+
+    Section(L"AVAN\u00C7ADO", L"Ctrl+Alt+V", kColL, kDebugCard.top);
+    Card(kDebugCard, 16, aHover[H_DEBUG]);
+    Text(L"Mostrar vetores de movimento", fBody.Get(),
+         R(kDebugCard.left + 18, kDebugCard.top, 240, kDebugCard.bottom - kDebugCard.top), Hex(kText));
+    Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (50 - 24) / 2, 40, 24, aDebug);
+
+    // ---------------- Coluna da direita ----------------
+    Section(L"TAXA DE QUADROS", nullptr, kColR, kStatBase.top);
     {
         const D2D1_RECT_F cards[2] = {kStatBase, kStatOut};
-        const wchar_t* names[2] = {L"Base", L"Saída"};
+        const wchar_t* names[2] = {L"Base", L"Sa\u00EDda"};
         const float vals[2] = {fb, fo};
         for (int i = 0; i < 2; i++) {
             const D2D1_RECT_F& c = cards[i];
             Card(c, 16, 0);
             Text(names[i], fSub.Get(), R(c.left + 16, c.top + 12, 120, 18), Hex(kTextDim));
+            const bool has = on && vals[i] > 0.5f;
             wchar_t v[16];
-            if (on && vals[i] > 0.5f) swprintf(v, 16, L"%.0f", vals[i]);
-            else swprintf(v, 16, L"—");
-            D2D1_COLOR_F vc = i == 1 ? Mix(Hex(kText), Hex(kAccentHi), aGlow) : Hex(kText);
-            Text(v, fValue.Get(), R(c.left + 14, c.top + 28, 130, 44), vc);
+            if (has) swprintf(v, 16, L"%.0f", vals[i]);
+            else     swprintf(v, 16, L"0");
+            D2D1_COLOR_F vc = !has ? Hex(0x4A4658) : (i == 1 ? Mix(Hex(kText), Hex(kAccentHi), aGlow) : Hex(kText));
+            Text(v, fValue.Get(), R(c.left + 14, c.top + 28, 100, 44), vc);
             float tw = TextWidth(v, fValue.Get());
-            Text(L"FPS", fUnit.Get(), R(c.left + 14 + tw + 4, c.top + 44, 40, 20), Hex(kTextDim));
+            Text(L"FPS", fUnit.Get(), R(c.left + 14 + tw + 5, c.top + 44, 40, 20), Hex(kTextDim));
         }
     }
 
-    // Dica de limite de FPS: taxa do monitor / multiplicador
+    // FPS do jogo (o usuario informa; o multiplicador e ajustado sozinho)
+    Section(L"FPS DO JOGO", L"trave no jogo ou no Radeon Chill", kColL, kFpsSeg.top);
     {
+        const wchar_t* labels[3] = {L"30", L"60", L"120"};
+        Segmented(kFpsSeg, labels, aFps, H_FPS0, fSeg.Get());
+    }
+
+    // Resultado: quantos FPS chegam na tela com o multiplicador atual
+    {
+        const unsigned hz = gSysInfo.refreshHz;
+        const unsigned base = (unsigned)gState.baseFps.load();
+        const unsigned outFps = base * (unsigned)mult;
+        const bool over = outFps > hz + hz / 50;
+        gRt->FillRoundedRectangle(D2D1::RoundedRect(kTip, 10, 10), B(Hex(kAccent, 0.08f)));
+        gRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kTip.left + 16, (kTip.top + kTip.bottom) / 2), 3.0f, 3.0f),
+                         B(over ? Hex(0xF0A35E) : Hex(kAccentHi)));
         wchar_t tip[96];
-        unsigned hz = gSysInfo.refreshHz;
-        swprintf(tip, 96, L"Dica: limite o jogo a %u FPS  (%u Hz \u00F7 %dx)", hz / (unsigned)mult, hz, mult);
-        Text(tip, fSub.Get(), R(M + 4, kStatBase.bottom + 8, W - 2 * M - 8, 18), Hex(0x6E6A80));
+        if (over) swprintf(tip, 96, L"%u FPS passa do monitor", outFps);
+        else      swprintf(tip, 96, L"Na tela: %u FPS", outFps);
+        Text(tip, fSub.Get(), D2D1::RectF(kTip.left + 28, kTip.top, kTip.right - 12, kTip.bottom),
+             over ? Hex(0xF5C89A) : Hex(0xC4B5FD));
+        wchar_t calc[48];
+        swprintf(calc, 48, L"%u \u00D7 %dx \u00B7 monitor %u Hz", base, mult, hz);
+        Text(calc, fRowValue.Get(), D2D1::RectF(kTip.left + 28, kTip.top, kTip.right - 14, kTip.bottom), Hex(0x6E6A80));
     }
 
     // Placa de video detectada
-    Text(L"PLACA DE V\u00CDDEO", fSection.Get(), R(M + 4, kGpuCard.top - 24, 200, 18), Hex(kTextDim));
-    Text(L"detectada automaticamente", fSectionR.Get(), R(W - M - 204, kGpuCard.top - 24, 200, 18), Hex(0x5E5A6E));
+    Section(L"PLACA DE V\u00CDDEO", L"detectada automaticamente", kColR, kGpuCard.top);
     Card(kGpuCard, 16, 0);
     {
         const float l = kGpuCard.left + 16, r = kGpuCard.right - 16, t = kGpuCard.top;
@@ -409,13 +491,6 @@ static void Paint()
                  i == 4 ? Hex(kAccentHi) : Hex(0xD4D0E0));
         }
     }
-
-    // Vetores de movimento (debug)
-    Card(kDebugCard, 16, aHover[H_DEBUG]);
-    Text(L"Mostrar vetores de movimento", fBody.Get(),
-         R(kDebugCard.left + 18, kDebugCard.top, 240, kDebugCard.bottom - kDebugCard.top), Hex(kText));
-    Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (50 - 24) / 2, 40, 24, aDebug);
-
 
     HRESULT hr = gRt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) { gRt.Reset(); gBrush.Reset(); gLogo.Reset(); }
@@ -442,7 +517,9 @@ static bool StepAnimations()
     step(aGlow,  gState.enabled.load() ? 1.0f : 0.0f);
     step(aDebug, gState.debugFlow.load() ? 1.0f : 0.0f);
     step(aSeg,   float(std::clamp(gState.multiplier.load(), 2, 4) - 2));
-    for (int i = 0; i < 8; i++) step(aHover[i], (gHover == i && i != H_NONE) ? 1.0f : 0.0f);
+    step(aGen,   float(std::clamp(gState.generator.load(), 0, 2)));
+    step(aFps,   float(FpsIndex()));
+    for (int i = 0; i < H_COUNT; i++) step(aHover[i], (gHover == i && i != H_NONE) ? 1.0f : 0.0f);
     return moving;
 }
 
@@ -466,6 +543,14 @@ static int HitTest(float x, float y)
     if (onDot(kMinPt))   return H_MIN;
     if (In(kMainCard, x, y))  return H_MAIN;
     if (In(kDebugCard, x, y)) return H_DEBUG;
+    if (In(kFpsSeg, x, y)) {
+        float sw = (kFpsSeg.right - kFpsSeg.left) / 3;
+        return H_FPS0 + std::clamp(int((x - kFpsSeg.left) / sw), 0, 2);
+    }
+    if (In(kGen, x, y)) {
+        float sw = (kGen.right - kGen.left) / 3;
+        return H_GEN0 + std::clamp(int((x - kGen.left) / sw), 0, 2);
+    }
     if (In(kSeg, x, y)) {
         float sw = (kSeg.right - kSeg.left) / 3;
         int i = std::clamp(int((x - kSeg.left) / sw), 0, 2);
@@ -489,6 +574,12 @@ static void Activate(int hit)
     case H_SEG2:  Command(CMD_X2); break;
     case H_SEG3:  Command(CMD_X3); break;
     case H_SEG4:  Command(CMD_X4); break;
+    case H_GEN0:  Command(CMD_GEN_FAST); break;
+    case H_GEN1:  Command(CMD_GEN_BALANCED); break;
+    case H_GEN2:  Command(CMD_GEN_QUALITY); break;
+    case H_FPS0:  Command(CMD_FPS30); break;
+    case H_FPS1:  Command(CMD_FPS60); break;
+    case H_FPS2:  Command(CMD_FPS120); break;
     case H_DEBUG: Command(CMD_DEBUG); break;
     }
 }
@@ -508,7 +599,7 @@ static void ApplyWindowSize()
     MONITORINFO mi = {sizeof(mi)}; GetMonitorInfoW(mon, &mi);
     int w = (int)std::lround(W * Scale()), h = (int)std::lround(H * Scale());
     int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
-    int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+    int y = std::max((int)mi.rcWork.top, (int)(mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2));
     SetWindowPos(gUi, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -655,6 +746,8 @@ static DWORD WINAPI UiThread(LPVOID)
     aMain = aGlow = gState.enabled ? 1.0f : 0.0f;
     aDebug = gState.debugFlow ? 1.0f : 0.0f;
     aSeg = float(std::clamp(gState.multiplier.load(), 2, 4) - 2);
+    aGen = float(std::clamp(gState.generator.load(), 0, 2));
+    aFps = float(FpsIndex());
 
     ShowWindow(gUi, SW_SHOW);
     SetForegroundWindow(gUi);

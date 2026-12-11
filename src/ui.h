@@ -10,13 +10,20 @@
 #include <atomic>
 
 // Comandos (mesmos ids dos atalhos globais registrados no overlay)
-enum Cmd { CMD_TOGGLE = 1, CMD_X2, CMD_X3, CMD_X4, CMD_DEBUG, CMD_QUIT };
+enum Cmd { CMD_TOGGLE = 1, CMD_X2, CMD_X3, CMD_X4, CMD_DEBUG, CMD_QUIT,
+           CMD_GEN_FAST, CMD_GEN_BALANCED, CMD_GEN_QUALITY, CMD_GEN_NEXT,
+           CMD_FPS30, CMD_FPS60, CMD_FPS120 };
+
+// Geradores de quadros (mesma ordem do gQuality no shader)
+enum Generator { GEN_FAST = 0, GEN_BALANCED = 1, GEN_QUALITY = 2 };
 
 struct SharedState {
     std::atomic<bool>  running{true};
     std::atomic<bool>  enabled{false};
     std::atomic<bool>  debugFlow{false};
     std::atomic<int>   multiplier{2};
+    std::atomic<int>   generator{GEN_QUALITY};
+    std::atomic<int>   baseFps{60};        // FPS do jogo informado pelo usuario (30/60/120)
     std::atomic<float> fpsBase{0.0f};
     std::atomic<float> fpsOut{0.0f};
 };

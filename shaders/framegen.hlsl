@@ -8,7 +8,8 @@
 //                      grosso para o mais fino (hierarquica)
 //    4. CS_Median    : filtro de mediana vetorial 3x3 no fluxo final
 //    5. PS_Interp    : gera o quadro intermediario no tempo t (0..1),
-//                      escolhendo por pixel o melhor vetor entre 8 candidatos
+//                      escolhendo por pixel o melhor vetor entre candidatos
+//                      (2, 5 ou 8, conforme o gerador escolhido)
 // =============================================================================
 
 cbuffer Params : register(b0)
@@ -24,6 +25,8 @@ cbuffer Params : register(b0)
     float  gFlowScale;    // unidade do fluxo (px do nivel 0) -> px da tela
     uint   gHasCoarse;    // 1 se existe um nivel mais grosso para predicao
     uint2  gCoarseSize;   // tamanho (em blocos) do fluxo do nivel grosso
+    uint   gQuality;      // gerador: 0 = Desempenho, 1 = Equilibrado, 2 = Qualidade
+    uint3  gPad;
 };
 
 Texture2D<float4> gColor      : register(t0);
@@ -219,23 +222,32 @@ float2 FlowAt(int2 b, int2 dims)
 }
 
 // Erro de um vetor candidato no ponto uv do quadro gerado: compara o anterior
-// (recuado t*mv) com o atual (avancado (1-t)*mv) em 5 pontos ao redor.
-// Vetor certo -> as duas imagens concordam -> erro baixo.
-float MatchCost(float2 uv, float2 mvPx, float t)
+// (recuado t*mv) com o atual (avancado (1-t)*mv). Vetor certo -> as duas
+// imagens concordam -> erro baixo. taps: 1 (so o centro), 3 ou 5 pontos.
+float MatchCost(float2 uv, float2 mvPx, float t, uint taps)
 {
     float2 mvUV = mvPx * gInvOut;
     float2 ua = uv - t * mvUV;
     float2 ub = uv + (1 - t) * mvUV;
     float2 o  = 2.0 * gInvOut;
     float c = 2.0 * abs(Luma(gPrevColor, ua) - Luma(gCurColor, ub));
-    c += abs(Luma(gPrevColor, ua + float2( o.x,  o.y)) - Luma(gCurColor, ub + float2( o.x,  o.y)));
-    c += abs(Luma(gPrevColor, ua + float2(-o.x,  o.y)) - Luma(gCurColor, ub + float2(-o.x,  o.y)));
-    c += abs(Luma(gPrevColor, ua + float2( o.x, -o.y)) - Luma(gCurColor, ub + float2( o.x, -o.y)));
-    c += abs(Luma(gPrevColor, ua + float2(-o.x, -o.y)) - Luma(gCurColor, ub + float2(-o.x, -o.y)));
+    float n = 2.0;
+    if (taps >= 3)
+    {
+        c += abs(Luma(gPrevColor, ua + float2( o.x,  o.y)) - Luma(gCurColor, ub + float2( o.x,  o.y)));
+        c += abs(Luma(gPrevColor, ua + float2(-o.x, -o.y)) - Luma(gCurColor, ub + float2(-o.x, -o.y)));
+        n += 2.0;
+    }
+    if (taps >= 5)
+    {
+        c += abs(Luma(gPrevColor, ua + float2(-o.x,  o.y)) - Luma(gCurColor, ub + float2(-o.x,  o.y)));
+        c += abs(Luma(gPrevColor, ua + float2( o.x, -o.y)) - Luma(gCurColor, ub + float2( o.x, -o.y)));
+        n += 2.0;
+    }
     // Amostras fora da tela nao valem: penaliza
     bool outA = any(ua < 0.0) || any(ua > 1.0);
     bool outB = any(ub < 0.0) || any(ub > 1.0);
-    return c / 6.0 + (outA || outB ? 0.05 : 0.0);
+    return c / n + (outA || outB ? 0.05 : 0.0);
 }
 
 float4 PS_Interp(VSOut i) : SV_Target
@@ -252,34 +264,62 @@ float4 PS_Interp(VSOut i) : SV_Target
     // O campo de fluxo e por blocos e esta na grade do quadro ATUAL. Misturar
     // vetores de blocos vizinhos (interpolacao bilinear) na borda entre um
     // objeto e o fundo cria um vetor que nao pertence a nenhum dos dois, e e
-    // isso que "entorta" a imagem. Em vez disso, testamos varios candidatos
-    // por pixel e ficamos com o que faz o quadro anterior e o atual concordarem.
+    // isso que "entorta" a imagem. Por isso testamos candidatos por pixel e
+    // ficamos com o que faz o quadro anterior e o atual concordarem.
+    // Os tres geradores diferem em quantos candidatos testam e com quantos pontos:
+    //   Desempenho : suave e parado, 1 ponto        (~4 leituras extras por pixel)
+    //   Equilibrado: 5 candidatos, 3 pontos          (~30)
+    //   Qualidade  : 8 candidatos, 5 pontos          (~80)
     float2 bf = i.pos.xy * gFlowUVScale * float2(dims) - 0.5;   // posicao em blocos
     int2   b0 = int2(floor(bf));
-
-    float2 cand[8];
-    cand[0] = mvSmooth;                                          // suave (bom no meio dos objetos)
-    cand[1] = FlowAt(b0,               dims);                    // 4 blocos mais proximos
-    cand[2] = FlowAt(b0 + int2(1, 0),  dims);
-    cand[3] = FlowAt(b0 + int2(0, 1),  dims);
-    cand[4] = FlowAt(b0 + int2(1, 1),  dims);
-    cand[5] = float2(0, 0);                                      // parado (HUD, texto)
-    // O que esta neste ponto no tempo t estara em p + (1-t)*mv no quadro atual:
-    // o vetor daquele bloco e candidato forte para objetos rapidos.
     float2 pProj = bf + 0.5 + (1 - t) * mvSmooth / (gFlowScale * BLOCK);
-    cand[6] = FlowAt(int2(floor(pProj)), dims);
     float2 pBack = bf + 0.5 - t * mvSmooth / (gFlowScale * BLOCK);
-    cand[7] = FlowAt(int2(floor(pBack)), dims);
 
-    // Pequena preferencia pelo vetor suave e pelo zero, para nao trocar de
-    // vetor a toa em areas lisas (onde todos os candidatos empatam).
-    static const float kBias[8] = { 0.80, 1.0, 1.0, 1.0, 1.0, 0.90, 1.0, 1.0 };
-    float2 mv = cand[0];
+    // Pequena preferencia pelo vetor suave (0.80) e pelo zero (0.90), para nao
+    // trocar de vetor a toa em areas lisas (onde todos os candidatos empatam).
+    float2 mv = mvSmooth;
     float  bestCost = 1e30;
-    [unroll] for (int k = 0; k < 8; k++)
+
+    if (gQuality == 0)
     {
-        float c = (MatchCost(i.uv, cand[k], t) + 0.004) * kBias[k];
-        if (c < bestCost) { bestCost = c; mv = cand[k]; }
+        float cs = (MatchCost(i.uv, mvSmooth, t, 1) + 0.004) * 0.80;
+        float cz = (MatchCost(i.uv, float2(0, 0), t, 1) + 0.004) * 0.90;
+        if (cz < cs) mv = float2(0, 0);
+    }
+    else if (gQuality == 1)
+    {
+        float2 cand[5];
+        cand[0] = mvSmooth;                                      // suave
+        cand[1] = FlowAt(int2(floor(bf + 0.5)), dims);           // bloco mais proximo
+        cand[2] = float2(0, 0);                                  // parado (HUD, texto)
+        cand[3] = FlowAt(int2(floor(pProj)), dims);              // para onde o objeto vai
+        cand[4] = FlowAt(int2(floor(pBack)), dims);              // de onde o objeto veio
+        static const float kBias5[5] = { 0.80, 1.0, 0.90, 1.0, 1.0 };
+        [unroll] for (int k = 0; k < 5; k++)
+        {
+            float c = (MatchCost(i.uv, cand[k], t, 3) + 0.004) * kBias5[k];
+            if (c < bestCost) { bestCost = c; mv = cand[k]; }
+        }
+    }
+    else
+    {
+        float2 cand[8];
+        cand[0] = mvSmooth;                                      // suave (bom no meio dos objetos)
+        cand[1] = FlowAt(b0,               dims);                // 4 blocos mais proximos
+        cand[2] = FlowAt(b0 + int2(1, 0),  dims);
+        cand[3] = FlowAt(b0 + int2(0, 1),  dims);
+        cand[4] = FlowAt(b0 + int2(1, 1),  dims);
+        cand[5] = float2(0, 0);                                  // parado (HUD, texto)
+        // O que esta neste ponto no tempo t estara em p + (1-t)*mv no quadro
+        // atual: o vetor daquele bloco e candidato forte para objetos rapidos.
+        cand[6] = FlowAt(int2(floor(pProj)), dims);
+        cand[7] = FlowAt(int2(floor(pBack)), dims);
+        static const float kBias8[8] = { 0.80, 1.0, 1.0, 1.0, 1.0, 0.90, 1.0, 1.0 };
+        [unroll] for (int k = 0; k < 8; k++)
+        {
+            float c = (MatchCost(i.uv, cand[k], t, 5) + 0.004) * kBias8[k];
+            if (c < bestCost) { bestCost = c; mv = cand[k]; }
+        }
     }
 
     float2 mvUV = mv * gInvOut;

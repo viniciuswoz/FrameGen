@@ -11,6 +11,7 @@
 //  Atalhos:
 //    Ctrl+Alt+F  liga/desliga          Ctrl+Alt+2/3/4  multiplicador 2x/3x/4x
 //    Ctrl+Alt+V  ver vetores de fluxo  Ctrl+Alt+Q      sair
+//    Ctrl+Alt+G  troca o gerador (Desempenho / Equilibrado / Qualidade)
 // =============================================================================
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <string>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <initializer_list>
 #include <utility>
@@ -56,8 +58,10 @@ struct Params {                    // deve bater com o cbuffer do HLSL (64 bytes
     float    flowScale;
     uint32_t hasCoarse;
     uint32_t coarseSize[2];
+    uint32_t quality;              // gerador escolhido (ui.h: Generator)
+    uint32_t pad[3];
 };
-static_assert(sizeof(Params) == 64, "Params precisa ter 64 bytes");
+static_assert(sizeof(Params) == 80, "Params precisa ter 80 bytes");
 
 struct Tex {
     ComPtr<ID3D11Texture2D>           tex;
@@ -72,6 +76,7 @@ static auto& gRunning    = gState.running;
 static auto& gEnabled    = gState.enabled;
 static auto& gDebugFlow  = gState.debugFlow;
 static auto& gMultiplier = gState.multiplier;
+static auto& gGenerator  = gState.generator;
 
 static HWND  gHwnd       = nullptr;
 static bool  gResetHistory = true;
@@ -295,6 +300,7 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
 {
     Params p = {};
     p.t = t; p.mode = gDebugFlow ? 1u : mode;
+    p.quality = (uint32_t)gGenerator.load();
     p.flowUVScale[0] = 1.0f / (16.0f * gFlowMed.w);
     p.flowUVScale[1] = 1.0f / (16.0f * gFlowMed.h);
     p.invOut[0] = 1.0f / gW; p.invOut[1] = 1.0f / gH;
@@ -322,7 +328,35 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
 // ---------------------------------------------------------------------------
 // Os mesmos ids servem para os atalhos e para os cliques da janela (ui.h)
 enum { HK_TOGGLE = CMD_TOGGLE, HK_X2 = CMD_X2, HK_X3 = CMD_X3, HK_X4 = CMD_X4,
-       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT };
+       HK_DEBUG = CMD_DEBUG, HK_QUIT = CMD_QUIT, HK_GEN_NEXT = CMD_GEN_NEXT };
+
+static const char* GeneratorName(int g)
+{
+    return g == GEN_FAST ? "Desempenho" : g == GEN_BALANCED ? "Equilibrado" : "Qualidade";
+}
+// Maior multiplicador cuja saida (fps x N) cabe na taxa do monitor (2% de folga).
+// Se nem 2x cabe, fica em 2x.
+static int BestMultiplier(int fps)
+{
+    const unsigned hz = gSysInfo.refreshHz ? gSysInfo.refreshHz : 60;
+    int best = 2;
+    for (int m = 2; m <= 4; m++)
+        if (fps * m <= hz * 1.02) best = m;
+    return best;
+}
+static void SetBaseFps(int fps)
+{
+    gState.baseFps = fps;
+    gMultiplier = BestMultiplier(fps);
+    printf("FPS do jogo: %d -> multiplicador %dx (%d FPS na tela, monitor %u Hz)\n",
+           fps, gMultiplier.load(), fps * gMultiplier.load(), gSysInfo.refreshHz);
+}
+
+static void SetGenerator(int g)
+{
+    gGenerator = std::clamp(g, (int)GEN_FAST, (int)GEN_QUALITY);
+    printf("Gerador: %s\n", GeneratorName(gGenerator));
+}
 
 static void SetEnabled(bool on)
 {
@@ -347,6 +381,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case HK_X4: gMultiplier = 4; printf("Multiplicador: 4x\n"); break;
         case HK_DEBUG: gDebugFlow = !gDebugFlow; printf("Visualizar fluxo: %s\n", gDebugFlow ? "sim" : "nao"); break;
         case HK_QUIT: gRunning = false; break;
+        case CMD_GEN_FAST:     SetGenerator(GEN_FAST); break;
+        case CMD_GEN_BALANCED: SetGenerator(GEN_BALANCED); break;
+        case CMD_GEN_QUALITY:  SetGenerator(GEN_QUALITY); break;
+        case HK_GEN_NEXT:      SetGenerator((gGenerator + 1) % 3); break;
+        case CMD_FPS30:        SetBaseFps(30); break;
+        case CMD_FPS60:        SetBaseFps(60); break;
+        case CMD_FPS120:       SetBaseFps(120); break;
         }
         UiRefresh();
         return 0;
@@ -383,6 +424,7 @@ static void CreateOverlay(const RECT& r)
     RegisterHotKey(gHwnd, HK_X4, mod, '4');
     RegisterHotKey(gHwnd, HK_DEBUG, mod, 'V');
     RegisterHotKey(gHwnd, HK_QUIT, mod, 'Q');
+    RegisterHotKey(gHwnd, HK_GEN_NEXT, mod, 'G');
 }
 
 // ---------------------------------------------------------------------------
@@ -572,10 +614,11 @@ int main(int argc, char** argv)
 
     printf("=== FrameGen ===\n"
            "Ctrl+Alt+F liga/desliga | Ctrl+Alt+2/3/4 multiplicador | "
-           "Ctrl+Alt+V ver fluxo | Ctrl+Alt+Q sair\n"
+           "Ctrl+Alt+V ver fluxo | Ctrl+Alt+G gerador | Ctrl+Alt+Q sair\n"
            "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
 
     InitD3D();
+    SetBaseFps(gState.baseFps);              // multiplicador inicial conforme o monitor
     UiStart(gHwnd);
     while (gRunning && !StartDuplication()) Sleep(500);
 
@@ -636,16 +679,25 @@ int main(int argc, char** argv)
         }
         EstimateMotion(prev, cur);
 
-        // 4) Mostra N-1 quadros gerados e depois o real, espacados no tempo
+        // 4) Mostra N-1 quadros gerados e depois o real, espacados no tempo.
+        //    Se o jogo esta travado no FPS que o usuario informou (medido dentro
+        //    de 25%), usa o intervalo exato 1/FPS: o ritmo fica mais regular do
+        //    que com a media medida, que oscila a cada quadro.
+        double dt = dtAvg;
+        const int baseFps = gState.baseFps;
+        if (baseFps > 0) {
+            const double target = 1.0 / baseFps;
+            if (std::fabs(dtAvg - target) < target * 0.25) dt = target;
+        }
         const int n = gMultiplier;
         const double start = NowSec();
         for (int k = 1; k < n; k++) {
             DrawFrame(prev, cur, float(k) / n, 0);
-            WaitUntil(start + (k - 1) * dtAvg / n);
+            WaitUntil(start + (k - 1) * dt / n);
             gSwap->Present(0, 0); statOut++;
         }
         DrawFrame(prev, cur, 1.0f, 2);
-        WaitUntil(start + (n - 1) * dtAvg / n);
+        WaitUntil(start + (n - 1) * dt / n);
         gSwap->Present(0, 0); statOut++;
 
         // Garante que o overlay continua por cima e mostra estatisticas

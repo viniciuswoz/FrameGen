@@ -10,6 +10,33 @@ tag, adicione a seção dela aqui no topo, no mesmo formato:
 - **🐛 Correções:** bugs corrigidos (se houver)
 - Link "Mudanças desde a vA.B.C" comparando com a versão anterior
 
+## v0.2.3 — Escolha do gerador
+
+### ✨ Adicionado
+- **Seletor "Gerador"** na janela, com três opções:
+  - **Desempenho**: o mais leve; testa só o movimento suavizado e "parado". Para placas mais fracas
+  - **Equilibrado**: meio-termo; testa 5 movimentos por pixel
+  - **Qualidade** (padrão): o gerador da v0.2.2, com 8 movimentos testados por pixel e o menor nível de distorção
+- Atalho **`Ctrl+Alt+G`** para trocar de gerador sem sair do jogo
+- **"FPS do jogo": 30, 60 ou 120**. Você informa a quantos FPS o jogo está travado e o FrameGen:
+  - escolhe sozinho o maior multiplicador que cabe na taxa do monitor (ex.: 60 FPS num monitor de 160 Hz → 2x = 120 FPS)
+  - usa o intervalo exato desse FPS para espaçar os quadros gerados, deixando o ritmo mais regular
+  - mostra o resultado logo abaixo do multiplicador (*"Na tela: 120 FPS · 60 × 2x · monitor 160 Hz"*), com aviso quando passa da taxa do monitor
+  - o multiplicador continua podendo ser trocado à mão
+
+### 🔄 Mudanças
+- **Janela nova, mais larga e em duas colunas**: à esquerda o ritmo (liga/desliga, FPS do jogo, multiplicador e resultado na tela, avançado) e à direita taxa de quadros, gerador e placa de vídeo. Ficou bem mais baixa e cabe em monitores menores
+- Cabeçalho com ícone, nome e status lado a lado; o status mostra também o gerador em uso (ex.: "Ativo · 2x · Qualidade")
+- A seção de FPS agora se chama "Taxa de quadros", para não confundir com o gerador "Desempenho"
+- Com o FrameGen desligado, o FPS mostra "0" em cinza em vez de um traço comprido
+
+### 🐛 Correções
+- A dica de limite de FPS ficava por cima do título "Placa de vídeo"; ela virou a faixa de resultado do "FPS do jogo", com espaço próprio
+
+Em um teste com fundo rolando, objeto rápido e HUD parado: Desempenho 25,4 dB, Equilibrado 29,4 dB e Qualidade 30,5 dB (PSNR; maior é melhor).
+
+**Mudanças desde a v0.2.2:** https://github.com/viniciuswoz/FrameGen/compare/v0.2.2...v0.2.3
+
 ## v0.2.2 — Imagem sem distorção
 
 ### 🐛 Correções
