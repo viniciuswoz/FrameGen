@@ -430,7 +430,18 @@ static void Paint()
     Switch(kDebugCard.right - 18 - 40, kDebugCard.top + (50 - 24) / 2, 40, 24, aDebug);
 
     // ---------------- Coluna da direita ----------------
-    Section(L"TAXA DE QUADROS", nullptr, kColR, kStatBase.top);
+    {
+        // Custo do FrameGen na placa: ajuda a escolher o gerador
+        wchar_t gpu[64] = L"";
+        const float ms = gState.gpuMs.load(), load = gState.gpuLoad.load();
+        if (on && ms > 0) swprintf(gpu, 64, L"GPU %.1f ms por quadro \u00B7 %.0f%%", ms, load * 100.0f);
+        const bool heavy = on && load > 0.5f;  // pesado: destaca em laranja
+        Section(L"TAXA DE QUADROS", gpu[0] && !heavy ? gpu : nullptr, kColR, kStatBase.top);
+        if (heavy && gpu[0]) {
+            D2D1_RECT_F r = R(kColR + 4, kStatBase.top - kLabelH, kColW - 8, 16);
+            Text(gpu, fSectionR.Get(), r, Hex(0xF0A35E));
+        }
+    }
     {
         const D2D1_RECT_F cards[2] = {kStatBase, kStatOut};
         const wchar_t* names[2] = {L"Base", L"Sa\u00EDda"};

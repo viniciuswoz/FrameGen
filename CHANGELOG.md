@@ -10,6 +10,22 @@ tag, adicione a seção dela aqui no topo, no mesmo formato:
 - **🐛 Correções:** bugs corrigidos (se houver)
 - Link "Mudanças desde a vA.B.C" comparando com a versão anterior
 
+## v0.2.5 — Mais leve na placa de vídeo
+
+### ⚡ Desempenho
+- **Gerador ~3x mais leve**: com o Auto, o FrameGen gera um quadro para cada refresh do monitor, e nos modos Equilibrado e Qualidade cada quadro testava vários vetores de movimento por pixel, em cores e em resolução cheia. Isso pesava na placa de vídeo e tirava desempenho do jogo. Agora a escolha do vetor é feita num passo separado, em meia resolução e só na luminância, e a resolução cheia só refina a escolha entre 4 vizinhos
+  - Qualidade: de ~90 para ~26 leituras de textura por pixel
+  - Equilibrado: de ~37 para ~19
+- Na mesma simulação de antes, a imagem ficou **melhor**, não pior: o Qualidade foi de 30,5 para 32,5 dB, e o erro no HUD caiu de 0,020 para 0,001 (a imagem reduzida tem menos ruído, então a escolha erra menos)
+
+### ✨ Adicionado
+- **Medidor de GPU** na janela, ao lado de "Taxa de quadros": quanto tempo de GPU o FrameGen gasta por quadro e que fração da placa ele ocupa. Fica laranja acima de 50%. O log (`--console`) mostra o mesmo
+
+### 🐛 Correções
+- **Menos quebras de ritmo**: o atraso de exibição agora deixa uma margem maior para quando a captura entrega um quadro do jogo um refresh atrasado. Numa simulação com a captura atrasando 10% dos quadros, os saltos caíram de 5,5% para 2,8% dos refreshes, e o atraso médio diminuiu ~1,5 ms
+
+**Mudanças desde a v0.2.4:** https://github.com/viniciuswoz/FrameGen/compare/v0.2.4...v0.2.5
+
 ## v0.2.4 — Movimento mais fluido
 
 ### ⚡ Fluidez

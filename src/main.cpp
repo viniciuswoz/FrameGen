@@ -91,7 +91,7 @@ static ComPtr<IDCompositionDevice>    gDcomp;
 static ComPtr<IDCompositionTarget>    gDcompTarget;
 static ComPtr<IDCompositionVisual>    gDcompVisual;
 
-static ComPtr<ID3D11ComputeShader> gCsLuma, gCsDown, gCsMotion, gCsMedian;
+static ComPtr<ID3D11ComputeShader> gCsLuma, gCsDown, gCsMotion, gCsMedian, gCsSelect;
 static ComPtr<ID3D11VertexShader>  gVsFull;
 static ComPtr<ID3D11PixelShader>   gPsInterp;
 static ComPtr<ID3D11Buffer>        gCb;
@@ -102,6 +102,7 @@ static Tex  gCap[2];                       // quadros reais (anterior/atual)
 static Tex  gLuma[2][kLevels];             // piramides de luminancia
 static Tex  gFlow[kLevels];                // fluxo por nivel (em blocos 8x8)
 static Tex  gFlowMed;                      // fluxo final filtrado
+static Tex  gSel;                          // vetor escolhido por pixel (meia resolucao)
 static int  gCur = 0;                      // indice do quadro atual
 
 static double gQpcFreq = 1.0;
@@ -188,6 +189,7 @@ static void CreateShaders()
     cs("CS_Down", gCsDown);
     cs("CS_Motion", gCsMotion);
     cs("CS_Median", gCsMedian);
+    cs("CS_Select", gCsSelect);
 
     auto vs = Compile("VS_Full", "vs_5_0");
     CHECK(gDev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &gVsFull), "VS");
@@ -221,6 +223,7 @@ static void CreateSizedResources(UINT w, UINT h, DXGI_FORMAT capFmt)
         lw = DivUp(lw, 2); lh = DivUp(lh, 2);
     }
     gFlowMed = MakeTex(gFlow[0].w, gFlow[0].h, DXGI_FORMAT_R16G16_FLOAT, true);
+    gSel     = MakeTex(gLuma[0][0].w, gLuma[0][0].h, DXGI_FORMAT_R16G16_FLOAT, true);
 
     gRtv.Reset();
     CHECK(gSwap->ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0), "ResizeBuffers");
@@ -255,6 +258,55 @@ static void Dispatch(ID3D11ComputeShader* cs, const Params& p,
     gCtx->CSSetUnorderedAccessViews(uavSlot, 1, &uav, nullptr);
     gCtx->Dispatch(DivUp(p.dstSize[0], 8), DivUp(p.dstSize[1], 8), 1);
     UnbindCompute();
+}
+
+// ---------------------------------------------------------------------------
+// Medicao do tempo de GPU (consultas de timestamp, lidas sem bloquear)
+// ---------------------------------------------------------------------------
+struct GpuTimer { ComPtr<ID3D11Query> disjoint, t0, t1; bool pending = false; };
+static GpuTimer  gGpuT[8];
+static int       gGpuNext = 0;
+static GpuTimer* gGpuOpen = nullptr;
+static double    gGpuSumMs = 0;            // soma do tempo de GPU desde a ultima estatistica
+
+static void GpuTimerInit()
+{
+    D3D11_QUERY_DESC dj = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, ts = {D3D11_QUERY_TIMESTAMP, 0};
+    for (auto& g : gGpuT) {
+        if (FAILED(gDev->CreateQuery(&dj, &g.disjoint)) || FAILED(gDev->CreateQuery(&ts, &g.t0)) ||
+            FAILED(gDev->CreateQuery(&ts, &g.t1))) { g.disjoint.Reset(); }
+    }
+}
+static void GpuBegin()
+{
+    if (gGpuOpen) return;
+    GpuTimer& g = gGpuT[gGpuNext];
+    if (!g.disjoint || g.pending) return;      // ainda esperando o resultado anterior: pula
+    gCtx->Begin(g.disjoint.Get());
+    gCtx->End(g.t0.Get());
+    gGpuOpen = &g;
+}
+static void GpuEnd()
+{
+    if (!gGpuOpen) return;
+    gCtx->End(gGpuOpen->t1.Get());
+    gCtx->End(gGpuOpen->disjoint.Get());
+    gGpuOpen->pending = true;
+    gGpuOpen = nullptr;
+    gGpuNext = (gGpuNext + 1) % 8;
+}
+static void GpuCollect()
+{
+    for (auto& g : gGpuT) {
+        if (!g.pending) continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj; UINT64 a = 0, b = 0;
+        const UINT f = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        if (gCtx->GetData(g.disjoint.Get(), &dj, sizeof(dj), f) != S_OK) continue;
+        if (gCtx->GetData(g.t0.Get(), &a, sizeof(a), f) != S_OK) continue;
+        if (gCtx->GetData(g.t1.Get(), &b, sizeof(b), f) != S_OK) continue;
+        g.pending = false;
+        if (!dj.Disjoint && dj.Frequency && b > a) gGpuSumMs += double(b - a) * 1000.0 / double(dj.Frequency);
+    }
 }
 
 // Constroi a piramide de luminancia do quadro atual
@@ -305,6 +357,16 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
     p.flowUVScale[1] = 1.0f / (16.0f * gFlowMed.h);
     p.invOut[0] = 1.0f / gW; p.invOut[1] = 1.0f / gH;
     p.flowScale = 2.0f;                       // nivel 0 tem metade da resolucao
+
+    // Equilibrado/Qualidade: escolhe os vetores em meia resolucao antes de desenhar
+    if (p.mode == 0 && p.quality != GEN_FAST) {
+        Params ps = p;
+        ps.srcSize[0] = ps.dstSize[0] = gSel.w;
+        ps.srcSize[1] = ps.dstSize[1] = gSel.h;
+        Dispatch(gCsSelect.Get(), ps,
+                 {{2, gLuma[prev][0].srv.Get()}, {3, gLuma[cur][0].srv.Get()}, {5, gFlowMed.srv.Get()}},
+                 1, gSel.uav.Get());
+    }
     SetParams(p);
 
     D3D11_VIEWPORT vp = {0, 0, (float)gW, (float)gH, 0, 1};
@@ -316,11 +378,12 @@ static void DrawFrame(int prev, int cur, float t, uint32_t mode)
     gCtx->PSSetShader(gPsInterp.Get(), nullptr, 0);
     gCtx->PSSetConstantBuffers(0, 1, gCb.GetAddressOf());
     gCtx->PSSetSamplers(0, 1, gSampler.GetAddressOf());
-    ID3D11ShaderResourceView* srvs[3] = {gFlowMed.srv.Get(), gCap[prev].srv.Get(), gCap[cur].srv.Get()};
-    gCtx->PSSetShaderResources(5, 3, srvs);
+    ID3D11ShaderResourceView* srvs[4] = {gFlowMed.srv.Get(), gCap[prev].srv.Get(), gCap[cur].srv.Get(),
+                                         gSel.srv.Get()};
+    gCtx->PSSetShaderResources(5, 4, srvs);
     gCtx->Draw(3, 0);
-    ID3D11ShaderResourceView* nullSrv[3] = {};
-    gCtx->PSSetShaderResources(5, 3, nullSrv);
+    ID3D11ShaderResourceView* nullSrv[4] = {};
+    gCtx->PSSetShaderResources(5, 4, nullSrv);
 }
 
 // ---------------------------------------------------------------------------
@@ -616,6 +679,7 @@ int main(int argc, char** argv)
            "Use o jogo em TELA CHEIA SEM BORDAS no monitor principal.\n\n");
 
     InitD3D();
+    GpuTimerInit();
     UiStart(gHwnd);
     while (gRunning && !StartDuplication()) Sleep(500);
 
@@ -648,6 +712,7 @@ int main(int argc, char** argv)
         const double before = NowSec();
         if (FAILED(gOutput->WaitForVBlank())) WaitUntil(before + refresh);
         const double vblank = NowSec();
+        GpuCollect();
 
         // 2) Pega o quadro novo do jogo, se houver (sem esperar)
         DXGI_OUTDUPL_FRAME_INFO fi;
@@ -670,6 +735,7 @@ int main(int argc, char** argv)
                 D3D11_TEXTURE2D_DESC fd; frame->GetDesc(&fd);
                 if (fd.Width != gW || fd.Height != gH) CreateSizedResources(fd.Width, fd.Height, fd.Format);
 
+                GpuBegin();
                 gCur ^= 1;
                 gCtx->CopyResource(gCap[gCur].tex.Get(), frame.Get());
                 gDupl->ReleaseFrame();
@@ -694,9 +760,10 @@ int main(int argc, char** argv)
                     // esteja logo no comeco do intervalo [tPrev, tCur]
                     if (lag < 0) lag = dtSmooth + 1.5 * refresh;
                     const double showAt = vblank + refresh - lag;
-                    const double err = (showAt - tPrev) - 0.1 * refresh;
+                    const double err = (showAt - tPrev) - 0.4 * refresh;   // margem que melhor absorve a variacao da captura
                     lag = std::clamp(lag + 0.15 * err, refresh, 0.2);
                 }
+                GpuEnd();
                 haveFrame = true;
                 shownFinal = false;
             }
@@ -723,13 +790,15 @@ int main(int argc, char** argv)
             const double showAt = vblank + refresh - (lag < 0 ? dt + 1.5 * refresh : lag);
             t = float(std::clamp((showAt - tPrev) / (tCur - tPrev), 0.0, 1.0));
         }
+        if (t >= 0.999f && shownFinal) continue;  // jogo parado: nao ha nada novo a mostrar
+        GpuBegin();
         if (t >= 0.999f) {
-            if (shownFinal) continue;            // jogo parado: nao ha nada novo a mostrar
             DrawFrame(gCur, gCur, 1.0f, 2);
             shownFinal = true;
         } else {
             DrawFrame(gCur ^ 1, gCur, t, 0);
         }
+        GpuEnd();
         gSwap->Present(0, 0); statOut++;
 
         // Garante que o overlay continua por cima e mostra estatisticas
@@ -737,8 +806,12 @@ int main(int argc, char** argv)
         if (now - statT0 >= 1.0) {
             float fb = float(statReal / (now - statT0)), fo = float(statOut / (now - statT0));
             gState.fpsBase = fb; gState.fpsOut = fo;
-            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (multiplicador %d, atraso %.1f ms)   ",
-                   fb, fo, gMultiplier.load(), lag * 1000.0);
+            const float gpuMs = statOut ? float(gGpuSumMs / statOut) : 0.0f;
+            const float load  = float(gGpuSumMs / 1000.0 / (now - statT0));
+            gState.gpuMs = gpuMs; gState.gpuLoad = load;
+            gGpuSumMs = 0;
+            printf("\rBase: %5.1f FPS  ->  Saida: %5.1f FPS  (multiplicador %d, atraso %.1f ms, GPU %.2f ms/quadro = %.0f%%)   ",
+                   fb, fo, gMultiplier.load(), lag * 1000.0, gpuMs, load * 100.0f);
             fflush(stdout);
             statReal = statOut = 0; statT0 = now;
             SetWindowPos(gHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

@@ -1,6 +1,6 @@
 <p align="center"><img src="res/framegen.png" width="128" alt="FrameGen"></p>
 
-# FrameGen — gerador de quadros para placas AMD (v0.2.4)
+# FrameGen — gerador de quadros para placas AMD (v0.2.5)
 
 Gera quadros intermediários a partir da captura de tela, no estilo do Lossless Scaling.
 Funciona em qualquer GPU com DirectX 11 (todas as AMD desde as RX 400, e também NVIDIA e Intel).
@@ -57,9 +57,11 @@ Captura (Desktop Duplication)
   → busca de movimento por blocos 8x8, do grosso pro fino (CS_Motion)
   → mediana 3x3 para limpar vetores errados                (CS_Median)
   → a cada refresh do monitor (WaitForVBlank), calcula a posição t
-    no tempo em que o quadro vai aparecer, escolhe por pixel o melhor
-    vetor entre 2, 5 ou 8 candidatos (conforme o gerador) e mistura o
-    anterior e o atual deslocados por ele                  (PS_Interp)
+    no tempo em que o quadro vai aparecer:
+    → escolhe, em meia resolução, o melhor vetor entre 5 ou 8
+      candidatos (Equilibrado/Qualidade)                   (CS_Select)
+    → em resolução cheia, refina entre os 4 vetores vizinhos e mistura
+      o anterior e o atual deslocados por ele              (PS_Interp)
   → overlay DirectComposition, excluído da própria captura
 ```
 Otimizações ativadas automaticamente: o feature level mais alto que a placa suporta

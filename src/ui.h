@@ -26,6 +26,8 @@ struct SharedState {
     std::atomic<int>   baseFps{60};        // FPS do jogo informado pelo usuario (30/60/120)
     std::atomic<float> fpsBase{0.0f};
     std::atomic<float> fpsOut{0.0f};
+    std::atomic<float> gpuMs{0.0f};       // tempo de GPU do FrameGen por quadro exibido (ms)
+    std::atomic<float> gpuLoad{0.0f};     // fracao do tempo da GPU usada pelo FrameGen (0..1)
 };
 extern SharedState gState;
 

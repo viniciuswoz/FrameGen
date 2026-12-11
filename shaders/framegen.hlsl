@@ -7,9 +7,12 @@
 //    3. CS_Motion    : estimativa de movimento por blocos 8x8, do nivel mais
 //                      grosso para o mais fino (hierarquica)
 //    4. CS_Median    : filtro de mediana vetorial 3x3 no fluxo final
-//    5. PS_Interp    : gera o quadro intermediario no tempo t (0..1),
-//                      escolhendo por pixel o melhor vetor entre candidatos
-//                      (2, 5 ou 8, conforme o gerador escolhido)
+//
+//  Por quadro exibido (tempo t, 0..1):
+//    5. CS_Select    : (Equilibrado/Qualidade) escolhe, em meia resolucao e na
+//                      luminancia, o melhor vetor entre 5 ou 8 candidatos
+//    6. PS_Interp    : gera o quadro em resolucao cheia; refina a escolha entre
+//                      os 4 vetores vizinhos e mistura o anterior e o atual
 // =============================================================================
 
 cbuffer Params : register(b0)
@@ -37,6 +40,7 @@ Texture2D<float2> gCoarseFlow : register(t4);
 Texture2D<float2> gFlowIn     : register(t5);
 Texture2D<float4> gPrevColor  : register(t6);
 Texture2D<float4> gCurColor   : register(t7);
+Texture2D<float2> gSelFlow    : register(t8);   // vetores escolhidos (CS_Select)
 
 RWTexture2D<float>  gOutLuma : register(u0);
 RWTexture2D<float2> gOutFlow : register(u1);
@@ -188,8 +192,107 @@ void CS_Median(uint3 id : SV_DispatchThreadID)
     gOutFlow[id.xy] = best;
 }
 
+// Vetor (em px de tela) do bloco b da textura de fluxo
+float2 FlowAt(int2 b, int2 dims)
+{
+    return gFlowIn.Load(int3(clamp(b, int2(0, 0), dims - 1), 0)) * gFlowScale;
+}
+
 // -----------------------------------------------------------------------------
-// 5. Geracao do quadro intermediario
+// 5. Escolha do vetor por pixel, em meia resolucao (Equilibrado e Qualidade)
+//
+//    O campo de fluxo e por blocos e esta na grade do quadro ATUAL. Misturar
+//    vetores de blocos vizinhos na borda entre um objeto e o fundo cria um vetor
+//    que nao pertence a nenhum dos dois, e e isso que "entorta" a imagem. Por
+//    isso testamos candidatos e ficamos com o que faz o quadro anterior e o
+//    atual concordarem. Fazer isso na luminancia em 1/2 custa ~1/8 do que custava
+//    em cores na resolucao cheia e erra menos (a imagem reduzida tem menos ruido).
+//    gSrcSize/gDstSize = tamanho da luminancia 1/2; vetores em px de tela.
+// -----------------------------------------------------------------------------
+float LumaCost(float2 hp, float2 mvPx, float t, uint taps, float2 invHalf)
+{
+    float2 mvH = mvPx * 0.5;                          // px de tela -> px de meia resolucao
+    float2 ua = (hp - t * mvH) * invHalf;
+    float2 ub = (hp + (1 - t) * mvH) * invHalf;
+    float2 o  = invHalf;                              // 1 px de meia resolucao = 2 px de tela
+    float c = 2.0 * abs(gPrevLuma.SampleLevel(gLinear, ua, 0) - gCurLuma.SampleLevel(gLinear, ub, 0));
+    float n = 2.0;
+    c += abs(gPrevLuma.SampleLevel(gLinear, ua + o, 0) - gCurLuma.SampleLevel(gLinear, ub + o, 0));
+    c += abs(gPrevLuma.SampleLevel(gLinear, ua - o, 0) - gCurLuma.SampleLevel(gLinear, ub - o, 0));
+    n += 2.0;
+    if (taps >= 5)
+    {
+        float2 o2 = float2(-o.x, o.y);
+        c += abs(gPrevLuma.SampleLevel(gLinear, ua + o2, 0) - gCurLuma.SampleLevel(gLinear, ub + o2, 0));
+        c += abs(gPrevLuma.SampleLevel(gLinear, ua - o2, 0) - gCurLuma.SampleLevel(gLinear, ub - o2, 0));
+        n += 2.0;
+    }
+    bool outA = any(ua < 0.0) || any(ua > 1.0);
+    bool outB = any(ub < 0.0) || any(ub > 1.0);
+    return c / n + (outA || outB ? 0.05 : 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void CS_Select(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= gDstSize)) return;
+    uint fw, fh; gFlowIn.GetDimensions(fw, fh);
+    int2 dims = int2(fw, fh);
+    float2 invHalf = 1.0 / float2(gSrcSize);
+    float2 hp = float2(id.xy) + 0.5;                  // centro em px de meia resolucao
+    float2 px = hp * 2.0;                             // em px de tela
+    float  t  = gT;
+
+    float2 mvSmooth = gFlowIn.SampleLevel(gLinear, px * gFlowUVScale, 0) * gFlowScale;
+    float2 bf    = px * gFlowUVScale * float2(dims) - 0.5;   // posicao em blocos
+    int2   b0    = int2(floor(bf));
+    float2 pProj = bf + 0.5 + (1 - t) * mvSmooth / (gFlowScale * BLOCK);
+    float2 pBack = bf + 0.5 - t * mvSmooth / (gFlowScale * BLOCK);
+
+    // Pequena preferencia pelo vetor suave (0.80) e pelo zero (0.90), para nao
+    // trocar de vetor a toa em areas lisas (onde todos os candidatos empatam).
+    float2 mv = mvSmooth;
+    float  bestCost = 1e30;
+    if (gQuality == 1)
+    {
+        float2 cand[5];
+        cand[0] = mvSmooth;                                      // suave
+        cand[1] = FlowAt(int2(floor(bf + 0.5)), dims);           // bloco mais proximo
+        cand[2] = float2(0, 0);                                  // parado (HUD, texto)
+        cand[3] = FlowAt(int2(floor(pProj)), dims);              // para onde o objeto vai
+        cand[4] = FlowAt(int2(floor(pBack)), dims);              // de onde o objeto veio
+        static const float kBias5[5] = { 0.80, 1.0, 0.90, 1.0, 1.0 };
+        [unroll] for (int k = 0; k < 5; k++)
+        {
+            float c = (LumaCost(hp, cand[k], t, 3, invHalf) + 0.004) * kBias5[k];
+            if (c < bestCost) { bestCost = c; mv = cand[k]; }
+        }
+    }
+    else
+    {
+        float2 cand[8];
+        cand[0] = mvSmooth;                                      // suave (bom no meio dos objetos)
+        cand[1] = FlowAt(b0,               dims);                // 4 blocos mais proximos
+        cand[2] = FlowAt(b0 + int2(1, 0),  dims);
+        cand[3] = FlowAt(b0 + int2(0, 1),  dims);
+        cand[4] = FlowAt(b0 + int2(1, 1),  dims);
+        cand[5] = float2(0, 0);                                  // parado (HUD, texto)
+        // O que esta neste ponto no tempo t estara em p + (1-t)*mv no quadro
+        // atual: o vetor daquele bloco e candidato forte para objetos rapidos.
+        cand[6] = FlowAt(int2(floor(pProj)), dims);
+        cand[7] = FlowAt(int2(floor(pBack)), dims);
+        static const float kBias8[8] = { 0.80, 1.0, 1.0, 1.0, 1.0, 0.90, 1.0, 1.0 };
+        [unroll] for (int k = 0; k < 8; k++)
+        {
+            float c = (LumaCost(hp, cand[k], t, 5, invHalf) + 0.004) * kBias8[k];
+            if (c < bestCost) { bestCost = c; mv = cand[k]; }
+        }
+    }
+    gOutFlow[id.xy] = mv;
+}
+
+// -----------------------------------------------------------------------------
+// 6. Geracao do quadro intermediario
 // -----------------------------------------------------------------------------
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -213,12 +316,6 @@ float3 FlowColor(float2 mv)
 float Luma(Texture2D<float4> tex, float2 uv)
 {
     return dot(tex.SampleLevel(gLinear, uv, 0).rgb, kLuma);
-}
-
-// Vetor (em px de tela) do bloco b da textura de fluxo
-float2 FlowAt(int2 b, int2 dims)
-{
-    return gFlowIn.Load(int3(clamp(b, int2(0, 0), dims - 1), 0)) * gFlowScale;
 }
 
 // Erro de um vetor candidato no ponto uv do quadro gerado: compara o anterior
@@ -261,64 +358,39 @@ float4 PS_Interp(VSOut i) : SV_Target
 
     float t = gT;
 
-    // O campo de fluxo e por blocos e esta na grade do quadro ATUAL. Misturar
-    // vetores de blocos vizinhos (interpolacao bilinear) na borda entre um
-    // objeto e o fundo cria um vetor que nao pertence a nenhum dos dois, e e
-    // isso que "entorta" a imagem. Por isso testamos candidatos por pixel e
-    // ficamos com o que faz o quadro anterior e o atual concordarem.
-    // Os tres geradores diferem em quantos candidatos testam e com quantos pontos:
-    //   Desempenho : suave e parado, 1 ponto        (~4 leituras extras por pixel)
-    //   Equilibrado: 5 candidatos, 3 pontos          (~30)
-    //   Qualidade  : 8 candidatos, 5 pontos          (~80)
-    float2 bf = i.pos.xy * gFlowUVScale * float2(dims) - 0.5;   // posicao em blocos
-    int2   b0 = int2(floor(bf));
-    float2 pProj = bf + 0.5 + (1 - t) * mvSmooth / (gFlowScale * BLOCK);
-    float2 pBack = bf + 0.5 - t * mvSmooth / (gFlowScale * BLOCK);
-
-    // Pequena preferencia pelo vetor suave (0.80) e pelo zero (0.90), para nao
-    // trocar de vetor a toa em areas lisas (onde todos os candidatos empatam).
     float2 mv = mvSmooth;
-    float  bestCost = 1e30;
-
     if (gQuality == 0)
     {
+        // Desempenho: so o vetor suave ou "parado", testados num ponto
         float cs = (MatchCost(i.uv, mvSmooth, t, 1) + 0.004) * 0.80;
         float cz = (MatchCost(i.uv, float2(0, 0), t, 1) + 0.004) * 0.90;
         if (cz < cs) mv = float2(0, 0);
     }
-    else if (gQuality == 1)
-    {
-        float2 cand[5];
-        cand[0] = mvSmooth;                                      // suave
-        cand[1] = FlowAt(int2(floor(bf + 0.5)), dims);           // bloco mais proximo
-        cand[2] = float2(0, 0);                                  // parado (HUD, texto)
-        cand[3] = FlowAt(int2(floor(pProj)), dims);              // para onde o objeto vai
-        cand[4] = FlowAt(int2(floor(pBack)), dims);              // de onde o objeto veio
-        static const float kBias5[5] = { 0.80, 1.0, 0.90, 1.0, 1.0 };
-        [unroll] for (int k = 0; k < 5; k++)
-        {
-            float c = (MatchCost(i.uv, cand[k], t, 3) + 0.004) * kBias5[k];
-            if (c < bestCost) { bestCost = c; mv = cand[k]; }
-        }
-    }
     else
     {
-        float2 cand[8];
-        cand[0] = mvSmooth;                                      // suave (bom no meio dos objetos)
-        cand[1] = FlowAt(b0,               dims);                // 4 blocos mais proximos
-        cand[2] = FlowAt(b0 + int2(1, 0),  dims);
-        cand[3] = FlowAt(b0 + int2(0, 1),  dims);
-        cand[4] = FlowAt(b0 + int2(1, 1),  dims);
-        cand[5] = float2(0, 0);                                  // parado (HUD, texto)
-        // O que esta neste ponto no tempo t estara em p + (1-t)*mv no quadro
-        // atual: o vetor daquele bloco e candidato forte para objetos rapidos.
-        cand[6] = FlowAt(int2(floor(pProj)), dims);
-        cand[7] = FlowAt(int2(floor(pBack)), dims);
-        static const float kBias8[8] = { 0.80, 1.0, 1.0, 1.0, 1.0, 0.90, 1.0, 1.0 };
-        [unroll] for (int k = 0; k < 8; k++)
+        // Equilibrado/Qualidade: o CS_Select ja escolheu um vetor a cada 2x2 px.
+        // Aqui, em resolucao cheia, ficamos com o melhor dos 4 vizinhos, para a
+        // borda dos objetos continuar nitida.
+        uint sw, sh; gSelFlow.GetDimensions(sw, sh);
+        int2   sMax = int2(sw, sh) - 1;
+        float2 hpos = i.pos.xy * 0.5 - 0.5;
+        int2   h0 = clamp(int2(floor(hpos)), int2(0, 0), sMax);
+        int2   h1 = min(h0 + 1, sMax);
+        float2 c[4];
+        c[0] = gSelFlow.Load(int3(h0, 0));
+        c[1] = gSelFlow.Load(int3(h1.x, h0.y, 0));
+        c[2] = gSelFlow.Load(int3(h0.x, h1.y, 0));
+        c[3] = gSelFlow.Load(int3(h1, 0));
+        float2 d = max(max(abs(c[1] - c[0]), abs(c[2] - c[0])), abs(c[3] - c[0]));
+        mv = c[0];
+        if (max(d.x, d.y) > 0.25)                     // vizinhos discordam: borda de objeto
         {
-            float c = (MatchCost(i.uv, cand[k], t, 5) + 0.004) * kBias8[k];
-            if (c < bestCost) { bestCost = c; mv = cand[k]; }
+            float bestCost = MatchCost(i.uv, c[0], t, 1);
+            [unroll] for (int k = 1; k < 4; k++)
+            {
+                float cost = MatchCost(i.uv, c[k], t, 1);
+                if (cost < bestCost - 1e-6) { bestCost = cost; mv = c[k]; }
+            }
         }
     }
 
